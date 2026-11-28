@@ -4,6 +4,10 @@
 @inline _read_field(x) = x
 @inline _read_field(x::Observable) = x[]
 
+@inline function _has_field(obj, name::Symbol)::Bool
+    return hasproperty(obj, name) && _read_field(getproperty(obj, name)) !== nothing
+end
+
 """
     project_to_dict(src) -> Dict{String, Any}
 

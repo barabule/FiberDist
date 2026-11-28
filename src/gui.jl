@@ -1766,7 +1766,18 @@ function build_save_load_panel!(state::AppState)
     end
 
     on(btn_export.clicks) do _
-        # TODO: save_file() -> export_mapping_vtp(...)
+        filepath = save_file(; filterlist = "vtu")
+        isempty(filepath) && return
+
+        if lowercase(splitext(filepath)[2]) != ".vtu"
+            filepath *= ".vtu"
+        end
+
+        try
+            export_surface_vtu(filepath, state)
+        catch err
+            @warn "Failed to export VTU file" filepath exception = (err, catch_backtrace())
+        end
     end
 
     return card_rect

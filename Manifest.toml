@@ -2,7 +2,7 @@
 
 julia_version = "1.13.2"
 manifest_format = "2.1"
-project_hash = "9e1f2c25f7485e9f42d07131613415436fd0fe09"
+project_hash = "656ef638c728527660fced47592aca68179fca34"
 
 [[deps.ATK_jll]]
 deps = ["Artifacts", "Glib_jll", "JLLWrappers", "Libdl"]
@@ -391,6 +391,13 @@ registries = "General"
 uuid = "fb6a15b2-703c-40df-9091-08a04967cfa9"
 version = "0.1.13"
 
+[[deps.CodecZlib]]
+deps = ["TranscodingStreams", "Zlib_jll"]
+git-tree-sha1 = "970758a3d591a2a5c2a907c53f2e2f8c1b1d3537"
+registries = "General"
+uuid = "944b1d66-785c-5afd-91f1-9de20f533193"
+version = "0.7.9"
+
 [[deps.CodecZstd]]
 deps = ["TranscodingStreams", "Zstd_jll"]
 git-tree-sha1 = "da54a6cd93c54950c15adf1d336cfd7d71f51a56"
@@ -727,7 +734,7 @@ version = "0.4.20"
     Symbolics = "0c5d862f-8b57-4792-8d23-62f2024744c7"
 
 [[deps.FiberDist]]
-deps = ["Adapt", "DataStructures", "DistanceTransforms", "FileIO", "GLMakie", "GeometryBasics", "Gmsh", "Interpolations", "JLD2", "KernelAbstractions", "LinearAlgebra", "MeshIO", "NativeFileDialog", "Printf", "Random", "Raycore", "SparseArrays", "StaticArrays"]
+deps = ["Adapt", "DataStructures", "DistanceTransforms", "FileIO", "GLMakie", "GeometryBasics", "Gmsh", "Interpolations", "JLD2", "KernelAbstractions", "LinearAlgebra", "MeshIO", "NativeFileDialog", "Printf", "Random", "Raycore", "SparseArrays", "StaticArrays", "WriteVTK"]
 path = "."
 uuid = "fb809db5-e7a1-44f1-ae43-b14be2969534"
 version = "0.1.0"
@@ -1471,6 +1478,13 @@ git-tree-sha1 = "9e887184f306b28dbfcff88cefbb0ec80f1aa9e0"
 registries = "General"
 uuid = "38a345b3-de98-5d2b-a5d3-14cd9215e700"
 version = "2.42.4+0"
+
+[[deps.LightXML]]
+deps = ["Libdl", "XML2_jll"]
+git-tree-sha1 = "aa971a09f0f1fe92fe772713a564aa48abe510df"
+registries = "General"
+uuid = "9c8b4983-aa76-5018-a973-4c85ecc9e179"
+version = "0.9.3"
 
 [[deps.LinearAlgebra]]
 deps = ["Libdl", "OpenBLAS_jll", "libblastrampoline_jll"]
@@ -2551,6 +2565,12 @@ weakdeps = ["LLVM"]
     [deps.UnsafeAtomics.extensions]
     UnsafeAtomicsLLVM = ["LLVM"]
 
+[[deps.VTKBase]]
+git-tree-sha1 = "78a5badcdbc551ea2783cebe374ddc2dbd744dd6"
+registries = "General"
+uuid = "4004b06d-e244-455f-a6ce-a5f9919cc534"
+version = "1.0.2"
+
 [[deps.VectorizationBase]]
 deps = ["ArrayInterface", "CPUSummary", "HostCPUFeatures", "IfElse", "LayoutPointers", "Libdl", "LinearAlgebra", "SIMDTypes", "Static", "StaticArrayInterface"]
 git-tree-sha1 = "807a234dc5e6132dd6cf4c9317ca0917c4001ab3"
@@ -2578,6 +2598,13 @@ git-tree-sha1 = "248a7031b3da79a127f14e5dc5f417e26f9f6db7"
 registries = "General"
 uuid = "efce3f68-66dc-5838-9240-27a6d6f5f9b6"
 version = "1.1.0"
+
+[[deps.WriteVTK]]
+deps = ["Base64", "CodecZlib", "FillArrays", "LightXML", "TranscodingStreams", "VTKBase"]
+git-tree-sha1 = "073f2ae23cc1aa11510772d4c156435cdb8d7087"
+registries = "General"
+uuid = "64499a7a-5c06-52f2-abe2-ccb03c286192"
+version = "1.22.0"
 
 [[deps.XML2_jll]]
 deps = ["Artifacts", "JLLWrappers", "Libdl", "Libiconv_jll", "Zlib_jll"]

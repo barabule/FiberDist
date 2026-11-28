@@ -22,6 +22,7 @@ Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 Raycore = "afc56b53-c9a9-482a-a956-d1d800e05559"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+WriteVTK = "64499a7a-5c06-52f2-abe2-ccb03c286192"
 
 [compat]
 Adapt = "4.8.0"
@@ -42,3 +43,4 @@ Random = "1.11.0"
 Raycore = "0.2.0"
 SparseArrays = "1.13.0"
 StaticArrays = "1.9.24"
+WriteVTK = "1.22.0"

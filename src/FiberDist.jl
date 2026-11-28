@@ -18,6 +18,8 @@ using Random
 using Adapt
 using NativeFileDialog
 using JLD2
+using WriteVTK
+
 
 include("typedefs.jl") #types
 
@@ -29,13 +31,14 @@ include("solve_eikonal_parallel.jl") # stage III - parallel voxel eikonal
 
 include("tangent_projection.jl") # stage IV project to surface mesh per triangle and compute 2.5d local FOT per half thickness layer
 
-# include("exporter.jl") #stage V - export to different formats
+
 
 # include("sparse_bricks.jl")
 # using .SparseBrick
 
 
 include("savefile.jl") #save / load functionality
+include("exporter.jl") #stage V - export to different formats
 
 include("viz.jl") #extra viz
 include("gui.jl")

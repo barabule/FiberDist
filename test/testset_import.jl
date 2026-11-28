@@ -487,3 +487,69 @@ end
     end
 end
 
+
+
+
+@testset "Surface-Only VTU Export" begin
+    pts = Point3f[
+        Point3f(0.0f0,  0.0f0,  0.0f0),
+        Point3f(10.0f0, 0.0f0,  0.0f0),
+        Point3f(5.0f0,  8.66f0, 0.0f0),
+        Point3f(5.0f0,  2.89f0, 8.16f0),
+    ]
+    tris = GeometryBasics.TriangleFace{Int}[
+        GeometryBasics.TriangleFace(1, 3, 2),
+        GeometryBasics.TriangleFace(1, 2, 4),
+        GeometryBasics.TriangleFace(2, 3, 4),
+        GeometryBasics.TriangleFace(3, 1, 4),
+    ]
+    tet_md = FD.MeshData(GeometryBasics.mesh(pts, tris))
+
+    n_layers = 4
+    zeta = Float32[(l - 0.5f0) / n_layers for l in 1:n_layers]
+    f_sample = FD.FOT5{Float32}(0.70f0, 0.20f0, 0.05f0, 0.01f0, -0.02f0)
+
+    tri_fot    = FD.LayeredFOT{Float32}(zeta, fill(f_sample, n_layers, 4), fill(f_sample, 4))
+    vertex_fot = FD.LayeredFOT{Float32}(zeta, fill(f_sample, n_layers, 4), fill(f_sample, 4))
+
+    dummy_stats = (
+        fill_time  = Float32[0.0, 0.25, 0.5, 0.75],
+        flow_dir   = fill(SVector{3, Float32}(1, 0, 0), 4),
+        normals    = fill(SVector{3, Float32}(0, 0, 1), 4),
+        divergence = zeros(Float32, 4),
+        masks      = (
+            weld_lines = Bool[false, true, false, false],
+            air_traps  = Bool[false, false, false, true],
+        ),
+    )
+
+    export_src = (
+        meshdata          = tet_md,
+        tri_fot           = tri_fot,
+        vertex_fot        = vertex_fot,
+        stats             = dummy_stats,
+        fill_time         = Float32[0.0, 0.2, 0.4, 0.8],
+        vertex_flow_dir   = fill(SVector{3, Float32}(1, 0, 0), 4),
+        polymer           = :pa66,
+        fiber             = :cf,
+        fiber_wt_fraction = 0.35f0,
+    )
+
+    mktempdir() do tmpdir
+        vtu_path = joinpath(tmpdir, "tet_surface.vtu")
+        written = FD.export_surface_vtu(vtu_path, export_src)
+
+        @test written == vtu_path
+        @test isfile(vtu_path)
+
+        xml_header = String(read(vtu_path, 2048))
+        @test occursin("UnstructuredGrid", xml_header)
+        @test occursin("FOT_ShellAvg", xml_header)
+        @test occursin("FOT_Layer_01", xml_header)
+        @test occursin("FOT_Layered", xml_header)
+        @test occursin("FillTime", xml_header)
+        @test occursin("FlowDirection", xml_header)
+        @test occursin("WeldLines", xml_header)
+        @test occursin("AirTraps", xml_header)
+    end
+end
