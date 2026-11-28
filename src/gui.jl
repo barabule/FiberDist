@@ -1701,6 +1701,116 @@ function build_material_selector!(state::AppState)
     return mat_selector_panel
 end
 
+###SAVE & LOAD
+
+function build_save_load_panel!(state::AppState)
+    sc = state.overlay_scene
+    panel_w = 240
+    panel_h = 46
+    margin = 14
+
+    card_rect = lift(state.lscene.scene.viewport) do vp
+        x0 = vp.origin[1] + vp.widths[1] - panel_w - margin
+        y0 = vp.origin[2] + margin
+        Rect2f(x0, y0, panel_w, panel_h)
+    end
+    draw_panel_card!(sc, card_rect; alpha = 0.90)
+
+    gl = GridLayout(
+        bbox = @lift(BBox(
+            $card_rect.origin[1] + 10,
+            $card_rect.origin[1] + $card_rect.widths[1] - 10,
+            $card_rect.origin[2] + 8,
+            $card_rect.origin[2] + $card_rect.widths[2] - 8
+        )),
+        colgap = 6,
+        alignmode = Inside(),
+    )
+    gl.parent = state.fig
+
+    btn_save   = Button(gl[1, 1]; label = "Save",   fontsize = 11, tellwidth = false, tellheight = false)
+    btn_load   = Button(gl[1, 2]; label = "Load",   fontsize = 11, tellwidth = false, tellheight = false)
+    btn_export = Button(gl[1, 3]; label = "Export", fontsize = 11, tellwidth = false, tellheight = false)
+
+    for btn in (btn_save, btn_load, btn_export)
+        set_overdraw_recursive!(btn.blockscene)
+    end
+
+    on(btn_save.clicks) do _
+        filepath = save_file(; filterlist = "jld2")
+        isempty(filepath) && return
+
+        if lowercase(splitext(filepath)[2]) != ".jld2"
+            filepath *= ".jld2"
+        end
+
+        try
+            save_project_dict(filepath, project_to_dict(state))
+        catch err
+            @warn "Failed to save project file" filepath exception = (err, catch_backtrace())
+        end
+    end
+
+    on(btn_load.clicks) do _
+        filepath = pick_file(; filterlist = "jld2")
+        (isempty(filepath) || !isfile(filepath)) && return
+        lowercase(splitext(filepath)[2]) == ".jld2" || return
+
+        try
+            raw_dict = load_project_dict(filepath)
+            proj = dict_to_project(raw_dict)
+            apply_project_to_state!(state, proj)
+        catch err
+            @warn "Failed to load project file" filepath exception = (err, catch_backtrace())
+        end
+    end
+
+    on(btn_export.clicks) do _
+        # TODO: save_file() -> export_mapping_vtp(...)
+    end
+
+    return card_rect
+end
+
+"""
+    apply_project_to_state!(state::AppState, proj::NamedTuple)
+
+Hydrates `state` from a deserialized project `NamedTuple` (from `dict_to_project`)
+in a coordinated sequence so voxelization, Eikonal solve, and FOT layers update once.
+"""
+function apply_project_to_state!(state::AppState, proj::NamedTuple)
+    # 1. Pause solver & FOT triggers while swapping geometry and settings
+    state.voxel_confirmed[]  = false
+    state.dragged_gate[]     = 0
+    state.hovered_gate[]     = 0
+
+    state.current_filepath[] = proj.current_filepath
+    state.is_cad_file[]      = proj.is_cad_file
+    state.cad_elem_size[]    = proj.cad_elem_size
+    state.cad_min_curv[]     = proj.cad_min_curv
+    state.cad_circle_pts[]   = proj.cad_circle_pts
+
+    # 2. Set `res.val` silently before `meshdata[]` so `voxeldata` computes once
+    state.res.val    = proj.res
+    state.meshdata[] = proj.meshdata
+    notify(state.res)
+
+    # 3. Override the default single gate created by `on(state.meshdata)`
+    restored_gates = isempty(proj.gates) ? state.gates[] : proj.gates
+    state.gates[]        = restored_gates
+    state.solver_gates[] = with_computed_gate_delays(restored_gates, state.voxeldata[])
+
+    # 4. Restore material & layer settings, then trigger solver + FOT reconstruction
+    state.polymer[]             = proj.polymer
+    state.fiber[]               = proj.fiber
+    state.fiber_wt_fraction[]   = proj.fiber_wt_fraction
+    state.num_half_thk_layers[] = proj.num_half_thk_layers
+
+    state.voxel_confirmed[] = true
+    return state
+end
+
+
 
 function build_hud!(state::AppState)
     left_panel_w = 260
@@ -1713,6 +1823,7 @@ function build_hud!(state::AppState)
     build_overlays_panel!(state, cb_rect, cb_card_w)
     build_timeline_panel!(state)
     build_material_selector!(state)
+    build_save_load_panel!(state)
 end
 
 
