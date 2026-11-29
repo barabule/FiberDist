@@ -44,7 +44,7 @@ function MeshData(mesh::GeometryBasics.AbstractMesh{3, T}) where T<:Real
     tri_faces = decompose(TriangleFace, faces)
     trimesh = GeometryBasics.Mesh(vertex_attributes(mesh), tri_faces)
 
-    tlas = TLAS([mesh], (mi, ti) -> UInt32(mi))
+    tlas = TLAS([mesh], (mi, ti) -> UInt32(ti))
 
     adj  = MeshAdjacency(trimesh)
 

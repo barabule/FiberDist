@@ -50,25 +50,33 @@ Base.@kwdef mutable struct AppState
     show_weld_lines::Observable{Bool} = Observable(false)   # Weld lines toggle
     show_air_traps::Observable{Bool} = Observable(false)    # Air traps toggle
     show_wireframe::Observable{Bool} = Observable(false)    # Mesh wireframe toggle
+    show_gates::Observable{Bool} = Observable(true)         # Valve gates visibility toggle
+    show_fot_probe::Observable{Bool} = Observable(true)     # FOT sampling probe visibility toggle
     flow_line_half_len::Observable{Float64}                 # Flow segment half-length
 
-    #material input
-    polymer::Observable{Symbol} = Observable(:pa6)            #polymer matrix material
-    fiber::Observable{Symbol} = Observable(:gf)               # :gf or :cf
-    fiber_wt_fraction::Observable{Float32} = Observable(0.3)  #fiber weight fraction - from 5% to 65% 
-    material_params::Observable{FiberMaterialParams}          #material params for kinematics
-    num_half_thk_layers::Observable{Int} = Observable(9) #number of layers for the kinematics reconstruction
-    tri_fot::Observable{LayeredFOT{Float32}}                 #per vertex and layer fot
+    # Material & FOT Reconstruction State
+    polymer::Observable{Symbol} = Observable(:pa6)
+    fiber::Observable{Symbol} = Observable(:gf)
+    fiber_wt_fraction::Observable{Float32} = Observable(0.3f0)
+    material_params::Observable{FiberMaterialParams}
+    num_half_thk_layers::Observable{Int} = Observable(9)
+    tri_fot::Observable{LayeredFOT{Float32}}
     vertex_fot::Observable{LayeredFOT{Float32}}
 
-    # Interactive Input State
-    hovered_gate::Observable{Int} = Observable(0)           # Hovered gate index
-    dragged_gate::Base.RefValue{Int} = Ref(0)               # Dragged gate index
-    resizing_gate::Base.RefValue{Bool} = Ref(false)         # Gate resize active
-    resize_start_y::Base.RefValue{Float32} = Ref(0.0f0)     # Drag start Y
-    resize_start_r::Base.RefValue{Float32} = Ref(1.0f0)     # Initial gate radius
-    gate_moved::Base.RefValue{Bool} = Ref(false)            # Gate changed flag
-    textbox_focused::Base.RefValue{Bool} = Ref(false)       # Textbox focus flag
+    # Interactive Input & FOT Probe State
+    hovered_gate::Observable{Int} = Observable(0)
+    dragged_gate::Base.RefValue{Int} = Ref(0)
+    resizing_gate::Base.RefValue{Bool} = Ref(false)
+    resize_start_y::Base.RefValue{Float32} = Ref(0.0f0)
+    resize_start_r::Base.RefValue{Float32} = Ref(1.0f0)
+    gate_moved::Base.RefValue{Bool} = Ref(false)
+    textbox_focused::Base.RefValue{Bool} = Ref(false)
+
+    fot_probe_pos::Observable{Point3f}                      # 3D position on surface
+    fot_probe_tri::Observable{Int}                          # Active sampled triangle index
+    hovered_fot_probe::Observable{Bool} = Observable(false) # Probe hover state
+    dragging_fot_probe::Base.RefValue{Bool} = Ref(false)    # Probe drag active
+    fot_probe_plot::Any = nothing
 end
 
 const CAD_EXTS  = Set([".step", ".stp", ".iges", ".igs", ".brep"])
@@ -122,6 +130,22 @@ function set_visible_recursive!(scene::Scene, vis::Bool)
 end
 
 
+function set_axis_visible!(ax::Axis, data_plots, vis::Bool)
+    for p in data_plots
+        p.visible[] = vis
+    end
+    ax.backgroundcolor[]     = vis ? RGBAf(0.98, 0.98, 0.99, 0.95) : RGBAf(0.0, 0.0, 0.0, 0.0)
+    ax.leftspinevisible[]    = vis
+    ax.bottomspinevisible[]  = vis
+    ax.xgridvisible[]        = vis
+    ax.ygridvisible[]        = vis
+    ax.xticksvisible[]       = vis
+    ax.yticksvisible[]       = vis
+    ax.xticklabelsvisible[]  = vis
+    ax.yticklabelsvisible[]  = vis
+    ax.xlabelvisible[]       = vis
+    ax.ylabelvisible[]       = vis
+end
 
 function pick_surface_point(state::AppState, mp)
     vp = state.lscene.scene.viewport[]
@@ -241,6 +265,65 @@ function with_computed_gate_delays(
     ]
 end
 
+
+"""
+    pick_surface_hit(state::AppState, mp) -> Union{Nothing, NamedTuple{(:point, :tri_idx), Tuple{Point3f, Int}}}
+
+Casts a ray from screen coordinates `mp` against `state.meshdata[].tlas` and returns
+both the exact 3D hit point and the 1-based hit triangle index.
+"""
+function pick_surface_hit(state::AppState, mp)
+    vp = state.lscene.scene.viewport[]
+    u = 2.0f0 * (Float32(mp[1]) - Float32(vp.origin[1])) / Float32(vp.widths[1]) - 1.0f0
+    v = 2.0f0 * (Float32(mp[2]) - Float32(vp.origin[2])) / Float32(vp.widths[2]) - 1.0f0
+    (-1.0f0 <= u <= 1.0f0 && -1.0f0 <= v <= 1.0f0) || return nothing
+
+    inv_pv = inv(state.lscene.scene.camera.projectionview[])
+    p_near_h = inv_pv * Vec4f(u, v, -1.0f0, 1.0f0)
+    p_far_h  = inv_pv * Vec4f(u, v,  1.0f0, 1.0f0)
+
+    p_near = Point3f(p_near_h[1], p_near_h[2], p_near_h[3]) / p_near_h[4]
+    p_far  = Point3f(p_far_h[1],  p_far_h[2],  p_far_h[3])  / p_far_h[4]
+
+    ray_vec = p_far - p_near
+    ray_len = norm(ray_vec)
+    ray_len > 1f-6 || return nothing
+
+    ray = Raycore.Ray(o = p_near, d = SVector{3, Float32}(ray_vec / ray_len))
+    hit_found, prim_idx, distance, _, _ = Raycore.closest_hit(state.meshdata[].tlas, ray)
+    hit_found || return nothing
+
+    hit_pt = p_near + Float32(distance) * (ray_vec / ray_len)
+    tri_idx = prim_idx.metadata #to get the tri id
+    
+    return (point = hit_pt, tri_idx = tri_idx)
+end
+
+function is_near_fot_probe(state::AppState, mp)::Bool
+    (state.voxel_confirmed[] && state.show_fot_probe[]) || return false
+
+    dx = Float32(state.voxeldata[].voxel_spacing[1])
+    r_ball = max(1.6f0 * dx, 1.2f0)
+    pos = state.fot_probe_pos[]
+
+    vp_origin = Point2f(state.lscene.scene.viewport[].origin)
+    mouse_px = Point2f(mp[1], mp[2])
+    mouse_local = mouse_px - vp_origin
+
+    plt, _ = Makie.pick(state.lscene.scene, mouse_px)
+    plt == state.fot_probe_plot && return true
+
+    cam_view = cameracontrols(state.lscene.scene)
+    right_vec = Vec3f(normalize(cross(cam_view.lookat[] - cam_view.eyeposition[], cam_view.upvector[])))
+    p_scr = Point2f(Makie.project(state.lscene.scene, pos))
+    p_rad_scr = Point2f(Makie.project(state.lscene.scene, pos + r_ball * right_vec))
+    r_px = max(norm(p_rad_scr - p_scr), 18.0f0)
+
+    return norm(mouse_local - p_scr) <= r_px
+end
+
+
+
 # =============================================================================
 # 3. State Initialization & Reactive Data Pipeline
 # =============================================================================
@@ -294,9 +377,19 @@ function init_app_state()::AppState
     gates = Observable([ValveGate(position = init_pos, open_time = 0.0f0, radius = init_r)])
     solver_gates = Observable(with_computed_gate_delays(gates[], voxeldata[]))
 
+    
     last_stats = Ref{Any}(
         project_voxel_to_mesh_triangles(meshdata[], voxeldata[], solve_eikonal_fim_ka(voxeldata[], solver_gates[]))
     )
+
+
+    n_init_tris   = length(last_stats[].centroids)
+    init_probe_tri = clamp(cld(n_init_tris, 2), 1, max(n_init_tris, 1))
+    init_probe_pos = Point3f(last_stats[].centroids[init_probe_tri])
+
+    fot_probe_tri = Observable(init_probe_tri)
+    fot_probe_pos = Observable(init_probe_pos)
+
 
     stats = map!(Observable{Any}(), meshdata, voxeldata, solver_gates, voxel_confirmed) do md, vd, gts, confirmed
         confirmed || return last_stats[]
@@ -419,6 +512,9 @@ function init_app_state()::AppState
         num_half_thk_layers = num_half_thk_layers,
         tri_fot            = tri_fot,
         vertex_fot         = vertex_fot,
+        fot_probe_pos      = fot_probe_pos,
+        fot_probe_tri      = fot_probe_tri,
+
     )
 
     on(state.meshdata) do md
@@ -428,6 +524,13 @@ function init_app_state()::AppState
         state.dragged_gate[] = 0
         state.gates[] = new_gates
         state.solver_gates[] = with_computed_gate_delays(new_gates, state.voxeldata[])
+
+        n_tris_new = length(GeometryBasics.faces(md.mesh))
+        p_idx = clamp(cld(n_tris_new, 2), 1, max(n_tris_new, 1))
+        state.dragging_fot_probe[] = false
+        state.fot_probe_tri[] = p_idx
+        state.fot_probe_pos[] = Point3f(state.stats[].centroids[p_idx])
+
         fit_camera_to_mesh!(state.lscene, md)
     end
 
@@ -732,12 +835,38 @@ function setup_3d_scene!(state::AppState)
         build_gate_meshes(state);
         transparency = true,
         shading = true,
-        visible = state.voxel_confirmed,
+        visible = @lift($(state.voxel_confirmed) && $(state.show_gates)),
     )
+
+    setup_fot_probe_3d!(state)
 
     setup_diagnostic_overlays_3d!(state)
     setup_orientation_triad!(state)
 end
+
+
+function setup_fot_probe_3d!(state::AppState)
+    lscene = state.lscene
+
+    probe_pts = @lift([$(state.fot_probe_pos)])
+    probe_radius = @lift(max(1.6f0 * Float32($(state.voxeldata).voxel_spacing[1]), 1.2f0))
+    probe_color = @lift(
+        $(state.hovered_fot_probe) ? RGBAf(0.10, 0.55, 1.0, 0.80) : RGBAf(0.15, 0.45, 0.95, 0.52)
+    )
+
+    state.fot_probe_plot = meshscatter!(
+        lscene,
+        probe_pts;
+        marker = GeometryBasics.Sphere(Point3f(0), 1.0f0),
+        markersize = probe_radius,
+        color = probe_color,
+        transparency = true,
+        shading = true,
+        visible = @lift($(state.voxel_confirmed) && $(state.show_fot_probe)),
+    )
+end
+
+
 
 """
     build_triad_mesh()
@@ -956,9 +1085,16 @@ function register_interaction_handlers!(state::AppState)
                 mp = events(fig).mouseposition[]
                 shift_down = is_shift_pressed(fig)
 
-                # If Shift is held, allow grabbing either the hovered gate or nearest gate under cursor
-                g_idx = find_near_gate(state, mp)
-                if g_idx == 0 && shift_down && state.hovered_gate[] > 0
+                # 1. Check FOT sampling probe drag first (unless Shift-resizing a gate)
+                if !shift_down && is_near_fot_probe(state, mp)
+                    state.dragging_fot_probe[] = true
+                    state.hovered_fot_probe[] = true
+                    return Consume(true)
+                end
+
+                # 2. Check valve gate selection / resize
+                g_idx = state.show_gates[] ? find_near_gate(state, mp) : 0
+                if g_idx == 0 && shift_down && state.show_gates[] && state.hovered_gate[] > 0
                     g_idx = state.hovered_gate[]
                 end
 
@@ -977,10 +1113,16 @@ function register_interaction_handlers!(state::AppState)
                     return Consume(true)
                 end
             elseif event.action == Mouse.release
+                if state.dragging_fot_probe[]
+                    state.dragging_fot_probe[] = false
+                    state.hovered_fot_probe[] = is_near_fot_probe(state, events(fig).mouseposition[])
+                    return Consume(true)
+                end
+
                 if state.dragged_gate[] > 0
                     state.dragged_gate[] = 0
                     state.resizing_gate[] = false
-                    state.hovered_gate[] = find_near_gate(state, events(fig).mouseposition[])
+                    state.hovered_gate[] = state.show_gates[] ? find_near_gate(state, events(fig).mouseposition[]) : 0
                     if state.gate_moved[]
                         state.gate_moved[] = false
                         updated = with_computed_gate_delays(state.gates[], state.voxeldata[])
@@ -994,17 +1136,27 @@ function register_interaction_handlers!(state::AppState)
         return Consume(false)
     end
 
-    # Live visual gate move OR Shift-drag radius scaling + hover highlight
     on(events(fig).mouseposition; priority = 10) do mp
         state.voxel_confirmed[] || return Consume(false)
-        g_drag = state.dragged_gate[]
 
+        # Active FOT probe drag over surface triangles
+        if state.dragging_fot_probe[] && ispressed(fig, Mouse.left)
+            hit = pick_surface_hit(state, mp)
+            if hit !== nothing
+                state.fot_probe_pos[] = hit.point
+                if state.fot_probe_tri[] != hit.tri_idx
+                    state.fot_probe_tri[] = hit.tri_idx
+                end
+            end
+            return Consume(true)
+        end
+
+        g_drag = state.dragged_gate[]
         if g_drag > 0 && ispressed(fig, Mouse.left) && 1 <= g_drag <= length(state.gates[])
             gts = copy(state.gates[])
             old_g = gts[g_drag]
 
             if state.resizing_gate[]
-                # Dragging up increases radius, dragging down decreases (~0.025 mm per pixel)
                 dy_px = Float32(mp[2]) - state.resize_start_y[]
                 raw_r = state.resize_start_r[] + 0.025f0 * dy_px
                 new_r = clamp(raw_r, GATE_RADIUS_MIN, GATE_RADIUS_MAX)
@@ -1024,7 +1176,12 @@ function register_interaction_handlers!(state::AppState)
             end
             return Consume(true)
         else
-            new_hover = find_near_gate(state, mp)
+            new_probe_hover = is_near_fot_probe(state, mp)
+            if state.hovered_fot_probe[] != new_probe_hover
+                state.hovered_fot_probe[] = new_probe_hover
+            end
+
+            new_hover = state.show_gates[] ? find_near_gate(state, mp) : 0
             if state.hovered_gate[] != new_hover
                 state.hovered_gate[] = new_hover
             end
@@ -1584,7 +1741,7 @@ end
 function build_overlays_panel!(state::AppState, cb_card_rect::Observable{Rect2f}, card_w::Int)
     sc = state.overlay_scene
     panel_w = card_w
-    panel_h = 150
+    panel_h = 206
 
     panel_card_rect = lift(state.lscene.scene.viewport, cb_card_rect) do vp, cb_rect
         x0 = vp.origin[1] + vp.widths[1] - panel_w - 14
@@ -1605,6 +1762,8 @@ function build_overlays_panel!(state::AppState, cb_card_rect::Observable{Rect2f}
         ("Weld Lines",     state.show_weld_lines),
         ("Air Traps",      state.show_air_traps),
         ("Wireframe",      state.show_wireframe),
+        ("Gates",          state.show_gates),
+        ("FOT Probe",      state.show_fot_probe),
     )
 
     for (idx, (label_txt, obs)) in enumerate(items)
@@ -1633,7 +1792,165 @@ function build_overlays_panel!(state::AppState, cb_card_rect::Observable{Rect2f}
             align = (:left, :center), overdraw = true,
         )
     end
+
+    return panel_card_rect
 end
+
+
+"""
+    build_fot_profile_panel!(state::AppState, overlays_card_rect::Observable{Rect2f})
+
+Creates a ~2:1 (310 by 155 px) HUD card directly beneath the Overlays card showing
+the mirrored through-thickness diagonal FOT components (`a11`, `a22`, `a33`) from
+`-h/2` (wall) -> `0` (core) -> `+h/2` (wall) at the sampled triangle's wall thickness.
+"""
+function build_fot_profile_panel!(state::AppState, overlays_card_rect::Observable{Rect2f})
+    sc = state.overlay_scene
+    card_w = 340
+    card_h = div(card_w, 2) # 2:1 width:height
+
+    card_rect = lift(state.lscene.scene.viewport, overlays_card_rect) do vp, ov_rect
+        x0 = vp.origin[1] + vp.widths[1] - card_w - 14
+        y0 = ov_rect.origin[2] - card_h - 12
+        Rect2f(x0, y0, card_w, card_h)
+    end
+
+    poly!(
+        sc,
+        card_rect;
+        color = RGBAf(1.0, 1.0, 1.0, 0.90),
+        strokecolor = RGBAf(0.5, 0.5, 0.5, 0.4),
+        strokewidth = 1.0,
+        overdraw = true,
+        visible = state.show_fot_probe,
+    )
+
+    # Read local wall thickness `h` directly from `state.stats[].thickness[face_id]`
+    profile_data = lift(state.tri_fot, state.fot_probe_tri, state.stats) do tfot, tri_idx, st
+        n_tris = nitems(tfot)
+        idx = clamp(tri_idx, 1, max(n_tris, 1))
+        n_l = nlayers(tfot)
+
+        h_raw = (idx <= length(st.thickness)) ? Float32(st.thickness[idx]) : 0.0f0
+        h_mm = (isfinite(h_raw) && h_raw > 0.0f0) ? h_raw : 0.1f0
+        half_h = 0.5f0 * h_mm
+
+        # `tfot.zeta` runs from core (0) to wall (1); mirror across 0 -> [-half_h, +half_h]
+        zeta = tfot.zeta
+        n_full = 2 * n_l
+        z_coords = Vector{Float32}(undef, n_full)
+        a11_vals = Vector{Float32}(undef, n_full)
+        a22_vals = Vector{Float32}(undef, n_full)
+        a33_vals = Vector{Float32}(undef, n_full)
+
+        @inbounds for l in 1:n_l
+            # Lower half: wall (-half_h) -> core (0)
+            src_low = n_l - l + 1
+            f_low = tfot[src_low, idx]
+            z_coords[l] = -zeta[src_low] * half_h
+            a11_vals[l] = get_a11(f_low)
+            a22_vals[l] = get_a22(f_low)
+            a33_vals[l] = get_a33(f_low)
+
+            # Upper half: core (0) -> wall (+half_h)
+            dst_high = n_l + l
+            f_high = tfot[l, idx]
+            z_coords[dst_high] = zeta[l] * half_h
+            a11_vals[dst_high] = get_a11(f_high)
+            a22_vals[dst_high] = get_a22(f_high)
+            a33_vals[dst_high] = get_a33(f_high)
+        end
+
+        return (
+            tri_idx = idx,
+            h_mm    = h_mm,
+            half_h  = half_h,
+            z       = z_coords,
+            a11     = a11_vals,
+            a22     = a22_vals,
+            a33     = a33_vals,
+        )
+    end
+
+    title_str = @lift("FOT Profile  (Tri #$( $(profile_data).tri_idx ), h = $(round($(profile_data).h_mm; digits=2)) mm)")
+    text!(
+        sc,
+        @lift(Point2f($card_rect.origin[1] + 10, $card_rect.origin[2] + $card_rect.widths[2] - 13));
+        text = title_str, fontsize = 11, font = :bold, color = :gray15,
+        align = (:left, :center), overdraw = true, visible = state.show_fot_probe,
+    )
+
+    # Inline color legend in header right
+    text!(
+        sc,
+        @lift(Point2f($card_rect.origin[1] + $card_rect.widths[1] - 10, $card_rect.origin[2] + $card_rect.widths[2] - 13));
+        text = "— a11  — a22  — a33", fontsize = 10, color = :gray30,
+        align = (:right, :center), overdraw = true, visible = state.show_fot_probe,
+    )
+
+    ax = Axis(
+        state.fig;
+        bbox = @lift(BBox(
+            $card_rect.origin[1] + 34,
+            $card_rect.origin[1] + $card_rect.widths[1] - 10,
+            $card_rect.origin[2] + 24,
+            $card_rect.origin[2] + $card_rect.widths[2] - 24
+        )),
+        backgroundcolor = RGBAf(0.98, 0.98, 0.99, 0.95),
+        xlabel = "z [mm] (Wall → Core → Wall)",
+        ylabel = "aᵢᵢ",
+        xlabelsize = 9,
+        ylabelsize = 10,
+        xticklabelsize = 8,
+        yticklabelsize = 8,
+        xlabelpadding = 2,
+        ylabelpadding = 3,
+        yticks = [0.0f0, 0.5f0, 1.0f0],
+        xgridvisible = true,
+        ygridvisible = true,
+        topspinevisible = false,
+        rightspinevisible = false,
+    )
+
+    on(profile_data; update = true) do d
+        hh = max(d.half_h, 0.05f0)
+        xlims!(ax, -hh, hh)
+        ylims!(ax, -0.02f0, 1.02f0)
+    end
+
+    # # Centerline marker at core (z = 0)
+    # vlines!(ax, [0.0f0]; color = RGBAf(0.4, 0.4, 0.45, 0.45), linestyle = :dash, linewidth = 1.0)
+
+    # lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a11); color = RGBf(0.85, 0.20, 0.20), linewidth = 1.8)
+    # lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a22); color = RGBf(0.16, 0.62, 0.28), linewidth = 1.8)
+    # lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a33); color = RGBf(0.18, 0.42, 0.88), linewidth = 1.8)
+
+    # set_overdraw_recursive!(ax.scene)
+    # set_overdraw_recursive!(ax.blockscene)
+
+    # on(state.show_fot_probe; update = true) do vis
+    #     set_axis_visible!(ax, vis)
+    # end
+    # Centerline marker at core (z = 0)
+    p_core = vlines!(ax, [0.0f0]; color = RGBAf(0.4, 0.4, 0.45, 0.45), linestyle = :dash, linewidth = 1.0)
+
+    p_a11 = lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a11); color = RGBf(0.85, 0.20, 0.20), linewidth = 1.8)
+    p_a22 = lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a22); color = RGBf(0.16, 0.62, 0.28), linewidth = 1.8)
+    p_a33 = lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a33); color = RGBf(0.18, 0.42, 0.88), linewidth = 1.8)
+
+    data_plots = (p_core, p_a11, p_a22, p_a33)
+    for p in data_plots
+        set_overdraw_recursive!(p)
+    end
+    set_overdraw_recursive!(ax.blockscene)
+
+    on(state.show_fot_probe; update = true) do vis
+        set_axis_visible!(ax, data_plots, vis)
+    end
+
+    return card_rect
+end
+
 
 
 function build_material_selector!(state::AppState)
@@ -1867,8 +2184,10 @@ function build_hud!(state::AppState)
     geom_rect = build_geometry_panel!(state, left_panel_w)
     build_voxel_panel!(state, geom_rect, left_panel_w)
 
-    cb_rect = build_colorbar_panel!(state, cb_card_w)
-    build_overlays_panel!(state, cb_rect, cb_card_w)
+    cb_rect       = build_colorbar_panel!(state, cb_card_w)
+    overlays_rect = build_overlays_panel!(state, cb_rect, cb_card_w)
+    build_fot_profile_panel!(state, overlays_rect)
+
     build_timeline_panel!(state)
     build_material_selector!(state)
     build_save_load_panel!(state)
