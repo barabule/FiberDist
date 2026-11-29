@@ -525,11 +525,16 @@ function init_app_state()::AppState
         state.gates[] = new_gates
         state.solver_gates[] = with_computed_gate_delays(new_gates, state.voxeldata[])
 
-        n_tris_new = length(GeometryBasics.faces(md.mesh))
+        faces  = GeometryBasics.faces(md.mesh)
+        coords = GeometryBasics.coordinates(md.mesh)
+        n_tris_new = length(faces)
         p_idx = clamp(cld(n_tris_new, 2), 1, max(n_tris_new, 1))
+        f = faces[p_idx]
+        p_mid = (Point3f(coords[f[1]]) + Point3f(coords[f[2]]) + Point3f(coords[f[3]])) / 3.0f0
+
         state.dragging_fot_probe[] = false
         state.fot_probe_tri[] = p_idx
-        state.fot_probe_pos[] = Point3f(state.stats[].centroids[p_idx])
+        state.fot_probe_pos[] = p_mid
 
         fit_camera_to_mesh!(state.lscene, md)
     end
@@ -788,6 +793,7 @@ function setup_3d_scene!(state::AppState)
     lscene = state.lscene
 
     plain_mesh = lift(state.meshdata) do md
+        
         m = md.mesh
         coords = Point3f[Point3f(p) for p in GeometryBasics.coordinates(m)]
         faces  = [
@@ -1455,12 +1461,14 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
             state.current_filepath[] = filepath
             state.is_cad_file[] = true
             state.voxel_confirmed[] = false
+            @info "filename $filepath"
             state.meshdata[] = load_step_mesh_as_surface(
                 filepath;
                 target_element_size = state.cad_elem_size[],
                 min_curvature_size = state.cad_min_curv[],
                 min_circle_points = state.cad_circle_pts[],
             )
+            @info "meshdata triggered"
         elseif ext in MESH_EXTS
             state.current_filepath[] = filepath
             state.is_cad_file[] = false
