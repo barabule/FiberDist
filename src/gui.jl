@@ -1126,10 +1126,11 @@ function set_block_visible!(block, vis::Bool)
     end
 end
 
-
 function build_geometry_panel!(state::AppState, left_panel_w::Int)
     sc = state.overlay_scene
-    geom_panel_h = @lift($(state.is_cad_file) ? 202 : 82)
+    # Compact height (168 px) for discrete mesh files (Element Size + Remesh Mesh),
+    # full height (202 px) for CAD files (adds Min Curvature + Remesh CAD)
+    geom_panel_h = @lift($(state.is_cad_file) ? 202 : 168)
 
     geom_card_rect = lift(state.lscene.scene.viewport, geom_panel_h) do vp, h
         x0 = vp.origin[1] + 14
@@ -1171,24 +1172,21 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
 
     offscreen_bbox = BBox(-2000.0, -1999.0, -2000.0, -1999.0)
 
-    # Row 1: Element Size
+    # Row 1: Element Size (always visible for both CAD and discrete surface remeshing)
     text!(
         sc,
         @lift(Point2f($geom_card_rect.origin[1] + 12, $geom_card_rect.origin[2] + $geom_card_rect.widths[2] - 95));
         text = "Element Size:", fontsize = 11, color = :gray20,
-        align = (:left, :center), visible = state.is_cad_file, overdraw = true,
+        align = (:left, :center), overdraw = true,
     )
 
     tb_elem_size = Textbox(
         sc;
-        bbox = lift(geom_card_rect, state.is_cad_file) do r, show_cad
-            show_cad || return offscreen_bbox
-            BBox(
-                r.origin[1] + 105, r.origin[1] + left_panel_w - 12,
-                r.origin[2] + r.widths[2] - 108,
-                r.origin[2] + r.widths[2] - 82
-            )
-        end,
+        bbox = @lift(BBox(
+            $geom_card_rect.origin[1] + 105, $geom_card_rect.origin[1] + left_panel_w - 12,
+            $geom_card_rect.origin[2] + $geom_card_rect.widths[2] - 108,
+            $geom_card_rect.origin[2] + $geom_card_rect.widths[2] - 82
+        )),
         stored_string = string(state.cad_elem_size[]),
         displayed_string = string(state.cad_elem_size[]),
         placeholder = "",
@@ -1197,7 +1195,7 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
     )
     set_overdraw_recursive!(tb_elem_size.blockscene)
 
-    # Row 2: Min Curvature
+    # Row 2: Min Curvature (CAD only)
     text!(
         sc,
         @lift(Point2f($geom_card_rect.origin[1] + 12, $geom_card_rect.origin[2] + $geom_card_rect.widths[2] - 129));
@@ -1223,31 +1221,58 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
     )
     set_overdraw_recursive!(tb_min_curv.blockscene)
 
-    # Row 3: Remesh CAD button
-    btn_remesh = Button(
+    # Row 3: Remesh CAD (CAD only, left half) & Remesh Mesh (always visible, right half or full width)
+    btn_remesh_cad = Button(
         sc;
         bbox = lift(geom_card_rect, state.is_cad_file) do r, show_cad
             show_cad || return offscreen_bbox
+            mid_x = r.origin[1] + 0.5 * left_panel_w
             BBox(
-                r.origin[1] + 12, r.origin[1] + left_panel_w - 12,
+                r.origin[1] + 12, mid_x - 3,
                 r.origin[2] + 14, r.origin[2] + 42
             )
         end,
-        label = "Remesh CAD", fontsize = 12, tellwidth = false, tellheight = false,
+        label = "Remesh CAD", fontsize = 11, tellwidth = false, tellheight = false,
     )
-    set_overdraw_recursive!(btn_remesh.blockscene)
+    set_overdraw_recursive!(btn_remesh_cad.blockscene)
+
+    btn_remesh_mesh = Button(
+        sc;
+        bbox = lift(geom_card_rect, state.is_cad_file) do r, show_cad
+            x_left = show_cad ? (r.origin[1] + 0.5 * left_panel_w + 3) : (r.origin[1] + 12)
+            BBox(
+                x_left, r.origin[1] + left_panel_w - 12,
+                r.origin[2] + 14, r.origin[2] + 42
+            )
+        end,
+        label = "Remesh Mesh", fontsize = 11, tellwidth = false, tellheight = false,
+    )
+    set_overdraw_recursive!(btn_remesh_mesh.blockscene)
+
     track_textbox_focus!(state, tb_elem_size, tb_min_curv)
 
     on(state.is_cad_file; update = true) do show_cad
-        for widget in (tb_elem_size, tb_min_curv, btn_remesh)
+        for widget in (tb_min_curv, btn_remesh_cad)
             set_block_visible!(widget, show_cad)
         end
     end
 
-    on(btn_remesh.clicks) do _
+    # Sync textboxes if `cad_elem_size` / `cad_min_curv` are updated by Load Project
+    on(state.cad_elem_size) do val
+        s = string(val)
+        tb_elem_size.displayed_string[] != s && (tb_elem_size.displayed_string[] = s)
+        tb_elem_size.stored_string[]    != s && (tb_elem_size.stored_string[]    = s)
+    end
+    on(state.cad_min_curv) do val
+        s = string(val)
+        tb_min_curv.displayed_string[] != s && (tb_min_curv.displayed_string[] = s)
+        tb_min_curv.stored_string[]    != s && (tb_min_curv.stored_string[]    = s)
+    end
+
+    on(btn_remesh_cad.clicks) do _
         state.is_cad_file[] || return
-        es = tryparse(Float64, tb_elem_size.stored_string[])
-        mc = tryparse(Float64, tb_min_curv.stored_string[])
+        es = tryparse(Float64, strip(tb_elem_size.stored_string[]))
+        mc = tryparse(Float64, strip(tb_min_curv.stored_string[]))
         es !== nothing && es > 0 && (state.cad_elem_size[] = es)
         mc !== nothing && mc > 0 && (state.cad_min_curv[] = mc)
 
@@ -1258,6 +1283,18 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
             min_curvature_size = state.cad_min_curv[],
             min_circle_points = state.cad_circle_pts[],
         )
+    end
+
+    on(btn_remesh_mesh.clicks) do _
+        es = tryparse(Float64, strip(tb_elem_size.stored_string[]))
+        es !== nothing && es > 0 && (state.cad_elem_size[] = es)
+
+        remeshed_surf = remesh_surface_gmsh(
+            state.meshdata[].mesh;
+            target_size = state.cad_elem_size[],
+        )
+        state.voxel_confirmed[] = false
+        state.meshdata[] = MeshData(remeshed_surf)
     end
 
     on(btn_load.clicks) do _
