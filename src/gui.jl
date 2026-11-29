@@ -978,7 +978,7 @@ function setup_diagnostic_overlays_3d!(state::AppState)
             push!(pts, p_mid + step_vec)
         end
 
-        align_flow_segments!(pts, st, dx; n_iters = 2)
+        align_flow_segments!(pts, st, dx; n_iters = 7)
         return pts
     end
 

@@ -101,6 +101,7 @@ Smooths tangent directions and laterally aligns upstream/downstream dashes onto 
 while keeping points offset along surface normals without BVH raycasts.
 """
 function align_flow_segments!(pts::Vector{Point3f}, st, dx::Float32; n_iters::Int = 2)
+    n_iters <=0 && return nothing 
     n_segs = length(pts) ÷ 2
     n_segs == 0 && return pts
 
@@ -229,7 +230,7 @@ function align_flow_segments!(pts::Vector{Point3f}, st, dx::Float32; n_iters::In
         pts[2s]     = mids[s] + step_vec
     end
 
-    return pts
+    return nothing
 end
 
 """
