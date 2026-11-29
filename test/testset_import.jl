@@ -30,6 +30,132 @@ end
     @test FD.is_valid(tet_mesh)
 end
 
+@testset "Discrete Surface Remeshing - Thin Plate Uniformity" begin
+    # Thin rectangular plate: 40 mm x 20 mm x 2 mm (12 triangles total: 2 per face)
+    Lx, Ly, t = 40.0f0, 20.0f0, 2.0f0
+
+    pts = Point3f[
+        Point3f(0.0f0, 0.0f0, 0.0f0), # 1
+        Point3f(Lx,    0.0f0, 0.0f0), # 2
+        Point3f(Lx,    Ly,    0.0f0), # 3
+        Point3f(0.0f0, Ly,    0.0f0), # 4
+        Point3f(0.0f0, 0.0f0, t),     # 5
+        Point3f(Lx,    0.0f0, t),     # 6
+        Point3f(Lx,    Ly,    t),     # 7
+        Point3f(0.0f0, Ly,    t),     # 8
+    ]
+
+    # Outward-oriented closed box triangulation (2 coarse triangles per face)
+    tris = GeometryBasics.TriangleFace{Int}[
+        # Bottom (z = 0)
+        GeometryBasics.TriangleFace(1, 3, 2),
+        GeometryBasics.TriangleFace(1, 4, 3),
+        # Top (z = t)
+        GeometryBasics.TriangleFace(5, 6, 7),
+        GeometryBasics.TriangleFace(5, 7, 8),
+        # Front (y = 0)
+        GeometryBasics.TriangleFace(1, 2, 6),
+        GeometryBasics.TriangleFace(1, 6, 5),
+        # Back (y = Ly)
+        GeometryBasics.TriangleFace(4, 7, 3),
+        GeometryBasics.TriangleFace(4, 8, 7),
+        # Left (x = 0)
+        GeometryBasics.TriangleFace(1, 5, 8),
+        GeometryBasics.TriangleFace(1, 8, 4),
+        # Right (x = Lx)
+        GeometryBasics.TriangleFace(2, 3, 7),
+        GeometryBasics.TriangleFace(2, 7, 6),
+    ]
+
+    plate_mesh = GeometryBasics.mesh(pts, tris)
+
+    function mesh_metrics(m::GeometryBasics.Mesh)
+        v = GeometryBasics.coordinates(m)
+        f = GeometryBasics.faces(m)
+        area = 0.0
+        edge_lengths = Float64[]
+        sizehint!(edge_lengths, 3 * length(f))
+
+        for tri in f
+            p1 = Vec3{Float64}(v[tri[1]])
+            p2 = Vec3{Float64}(v[tri[2]])
+            p3 = Vec3{Float64}(v[tri[3]])
+            area += 0.5 * norm(cross(p2 - p1, p3 - p1))
+            push!(edge_lengths, norm(p2 - p1), norm(p3 - p2), norm(p1 - p3))
+        end
+        return area, edge_lengths
+    end
+
+    orig_area, orig_edges = mesh_metrics(plate_mesh)
+    expected_area = 2.0 * (Lx * Ly + Lx * t + Ly * t)
+    @test orig_area ≈ expected_area rtol = 1e-5
+
+    orig_cv    = std(orig_edges) / mean(orig_edges)
+    orig_ratio = maximum(orig_edges) / minimum(orig_edges)
+    @test orig_ratio > 20.0
+
+    # Remesh with target element size equal to wall thickness `t`
+    remeshed = FD.remesh_surface_gmsh(
+        plate_mesh;
+        target_size = t,
+        feature_angle_deg = 40.0,
+    )
+
+    new_verts = GeometryBasics.coordinates(remeshed)
+    new_faces = GeometryBasics.faces(remeshed)
+    new_area, new_edges = mesh_metrics(remeshed)
+
+    new_cv    = std(new_edges) / mean(new_edges)
+    new_ratio = maximum(new_edges) / minimum(new_edges)
+
+    # 1. Broad faces are subdivided into finer triangles
+    @test length(new_faces) > 10 * length(tris)
+    @test maximum(new_edges) < 0.25 * maximum(orig_edges)
+
+    # 2. Edge-length uniformity improves significantly compared to the coarse plate
+    @test new_cv < 0.5 * orig_cv
+    @test new_ratio < 0.25 * orig_ratio
+
+    # 3. Surface area and bounding box remain preserved
+    @test new_area ≈ orig_area rtol = 1e-3
+
+    orig_min = reduce((a, b) -> min.(a, b), pts)
+    orig_max = reduce((a, b) -> max.(a, b), pts)
+    new_min  = reduce((a, b) -> min.(a, b), new_verts)
+    new_max  = reduce((a, b) -> max.(a, b), new_verts)
+    @test isapprox(Vec3f(new_min), Vec3f(orig_min); atol = 1f-3)
+    @test isapprox(Vec3f(new_max), Vec3f(orig_max); atol = 1f-3)
+
+    # 4. Closed watertight manifold topology (V - E + F = 2)
+    n_v = length(new_verts)
+    directed_edges   = Set{Tuple{Int, Int}}()
+    undirected_edges = Set{Tuple{Int, Int}}()
+    all_indices_valid = true
+    all_tris_nondegenerate = true
+
+    for tri in new_faces
+        i1 = Int(GeometryBasics.value(tri[1]))
+        i2 = Int(GeometryBasics.value(tri[2]))
+        i3 = Int(GeometryBasics.value(tri[3]))
+
+        if !(1 <= i1 <= n_v && 1 <= i2 <= n_v && 1 <= i3 <= n_v)
+            all_indices_valid = false
+        end
+        if i1 == i2 || i2 == i3 || i3 == i1
+            all_tris_nondegenerate = false
+        end
+
+        for (a, b) in ((i1, i2), (i2, i3), (i3, i1))
+            push!(directed_edges, (a, b))
+            push!(undirected_edges, a < b ? (a, b) : (b, a))
+        end
+    end
+
+    @test all_indices_valid
+    @test all_tris_nondegenerate
+    @test length(directed_edges) == 2 * length(undirected_edges)
+    @test n_v - length(undirected_edges) + length(new_faces) == 2
+end
 
 
 @testset "Voxelization Solve and Project" verbose = true begin

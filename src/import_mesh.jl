@@ -336,3 +336,109 @@ end
 @inline tri_neighbors(adj::MeshAdjacency, idx::Int) =
     @view adj.neighbors[adj.offsets[idx]:(adj.offsets[idx + 1] - 1)]
 
+
+
+function remesh_surface_gmsh(
+    mesh::GeometryBasics.Mesh;
+    target_size::Real,
+    feature_angle_deg::Real = 40.0,
+    curve_angle_deg::Real = 180.0,
+    algorithm::Int = 5, # 5 = Delaunay, 1 = MeshAdapt (both avoid Frontal-Delaunay stalls on discrete patches)
+)
+    # Initialize once per Julia session; never call gmsh.finalize() mid-session
+    if gmsh.isInitialized() == 0
+        gmsh.initialize()
+    end
+
+    # Use a unique model name so stale models never collide
+    model_name = "discrete_remesh_" * string(time_ns())
+    gmsh.model.add(model_name)
+
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("General.NumThreads", 1)
+
+        verts = GeometryBasics.coordinates(mesh)
+        faces = GeometryBasics.faces(mesh)
+
+        n_verts = length(verts)
+        n_faces = length(faces)
+
+        node_tags = collect(Csize_t, 1:n_verts)
+        coords = Vector{Cdouble}(undef, 3 * n_verts)
+        @inbounds for i in 1:n_verts
+            p = verts[i]
+            coords[3i - 2] = Cdouble(p[1])
+            coords[3i - 1] = Cdouble(p[2])
+            coords[3i]     = Cdouble(p[3])
+        end
+
+        tri_tags = collect(Csize_t, 1:n_faces)
+        tri_conn = Vector{Csize_t}(undef, 3 * n_faces)
+        @inbounds for i in 1:n_faces
+            f = faces[i]
+            tri_conn[3i - 2] = Csize_t(GeometryBasics.value(f[1]))
+            tri_conn[3i - 1] = Csize_t(GeometryBasics.value(f[2]))
+            tri_conn[3i]     = Csize_t(GeometryBasics.value(f[3]))
+        end
+
+        surf_tag = gmsh.model.addDiscreteEntity(2)
+        gmsh.model.mesh.addNodes(2, surf_tag, node_tags, coords)
+        gmsh.model.mesh.addElementsByType(surf_tag, 2, tri_tags, tri_conn)
+
+        gmsh.model.mesh.removeDuplicateNodes()
+
+        # Give coarse flat faces at least 1 interior/midpoint subdivision before
+        # harmonic parametrization so single-triangle faces don't degenerate
+        if n_faces < 32
+            gmsh.model.mesh.refine()
+        end
+
+        gmsh.model.mesh.classifySurfaces(
+            deg2rad(feature_angle_deg),
+            true,
+            true,
+            deg2rad(curve_angle_deg),
+        )
+        gmsh.model.mesh.createGeometry()
+
+        h = Cdouble(target_size)
+        gmsh.option.setNumber("Mesh.Algorithm", algorithm)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeMin", h)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", h)
+
+        gmsh.model.mesh.generate(2)
+
+        out_tags, out_coords, _ = gmsh.model.mesh.getNodes()
+        tag_to_idx = Dict{Csize_t, Int}(tag => i for (i, tag) in enumerate(out_tags))
+
+        new_verts = Vector{Point3f}(undef, length(out_tags))
+        @inbounds for i in eachindex(out_tags)
+            new_verts[i] = Point3f(
+                Float32(out_coords[3i - 2]),
+                Float32(out_coords[3i - 1]),
+                Float32(out_coords[3i]),
+            )
+        end
+
+        new_faces = GeometryBasics.TriangleFace{Int}[]
+        for (_, stag) in gmsh.model.getEntities(2)
+            _, elem_nodes = gmsh.model.mesh.getElementsByType(2, stag)
+            n_el = length(elem_nodes) ÷ 3
+            sizehint!(new_faces, length(new_faces) + n_el)
+            @inbounds for e in 1:n_el
+                v1 = tag_to_idx[elem_nodes[3e - 2]]
+                v2 = tag_to_idx[elem_nodes[3e - 1]]
+                v3 = tag_to_idx[elem_nodes[3e]]
+                push!(new_faces, GeometryBasics.TriangleFace{Int}(v1, v2, v3))
+            end
+        end
+
+        return GeometryBasics.mesh(new_verts, new_faces)
+    finally
+        gmsh.model.remove()
+    end
+end
