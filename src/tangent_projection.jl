@@ -188,6 +188,8 @@ function project_voxel_to_mesh_triangles(
         end
     end
 
+    refine_wall_thickness_raycast!(tri_thickness, meshdata,tri_centroids, tri_normals, dx)
+
     # Pass 2 (Parallel): Surface divergence and defect masks using lock-free CSR adjacency
     tri_div        = zeros(T, n_tris)
     weld_vec       = Vector{Bool}(undef, n_tris)
@@ -267,6 +269,112 @@ function project_voxel_to_mesh_triangles(
         divergence = tri_div,
         masks
     )
+end
+
+
+
+"""
+    refine_wall_thickness_raycast!(
+        thickness::AbstractVector{Float32},
+        md::MeshData,
+        centroids::AbstractVector{<:AbstractVector{<:Real}},
+        normals::AbstractVector{<:AbstractVector{<:Real}},
+        dx::Float32;
+        voxel_margin::Float32 = 2.0f0,
+        min_opposing_dot::Float32 = -0.65f0,
+        smooth_iters::Int = 2,
+    )
+
+Refines voxel-derived triangle wall thicknesses `thickness` by casting inward rays
+along `-normals[i]` against `md.tlas` within `[0.25 * h_vox, h_vox + voxel_margin * dx]`.
+Rejects fillet/rib/grazing hits via opposing-normal gating and smoothly propagates
+wall thickness into unhit fillet/junction triangles over `md.adj` (CSR adjacency).
+"""
+function refine_wall_thickness_raycast!(
+    thickness::AbstractVector{Float32},
+    md::MeshData,
+    centroids::AbstractVector{<:AbstractVector{<:Real}},
+    normals::AbstractVector{<:AbstractVector{<:Real}},
+    dx::Float32;
+    voxel_margin::Float32 = 2.0f0,
+    min_opposing_dot::Float32 = -0.65f0,
+    smooth_iters::Int = 2,
+)
+    n_tris = length(thickness)
+    n_tris == 0 && return thickness
+
+    eps_origin = max(1f-3 * dx, 1f-5)
+    ray_confirmed = falses(n_tris)
+
+    @inbounds for i in 1:n_tris
+        h_vox = thickness[i]
+        (isfinite(h_vox) && h_vox > 0.0f0) || continue
+
+        n_i = SVector{3, Float32}(normals[i])
+        n_len = norm(n_i)
+        n_len > 1f-6 || continue
+        n_hat = n_i / n_len
+
+        c_i = SVector{3, Float32}(centroids[i])
+        ray_dir = -n_hat
+        ray_org = c_i + eps_origin * ray_dir
+
+        d_min = max(0.25f0 * h_vox, 0.4f0 * dx)
+        d_max = h_vox + voxel_margin * dx
+
+        ray = Raycore.Ray(o = Point3f(ray_org), d = ray_dir)
+        hit_found, prim, dist, _, _ = Raycore.closest_hit(md.tlas, ray)
+        hit_found || continue
+
+        d_total = Float32(dist) + eps_origin
+        (d_min <= d_total <= d_max) || continue
+
+        hit_tri = Int(prim.metadata)
+        (1 <= hit_tri <= n_tris && hit_tri != i) || continue
+
+        n_hit = SVector{3, Float32}(normals[hit_tri])
+        nh_len = norm(n_hit)
+        nh_len > 1f-6 || continue
+        n_hit_hat = n_hit / nh_len
+
+        # Reject grazing hits, fillet diagonals, and rib sidewalls
+        opp_dot = dot(n_hat, n_hit_hat)
+        opp_dot <= min_opposing_dot || continue
+
+        # Draft-angle correction: converts slanted chord `d_total` to perpendicular wall thickness
+        cos_half = clamp(0.5f0 * (1.0f0 - opp_dot), 0.5f0, 1.0f0)
+        thickness[i] = d_total * cos_half
+        ray_confirmed[i] = true
+    end
+
+    # Propagate exact thickness smoothly into unconfirmed fillet / rib-root triangles
+    # using CSR `md.adj` (`offsets`, `neighbors`) while holding ray-confirmed walls fixed.
+    offsets   = md.adj.offsets
+    neighbors = md.adj.neighbors
+    if smooth_iters > 0 && length(offsets) >= n_tris + 1
+        buf = copy(thickness)
+        for _ in 1:smooth_iters
+            @inbounds for i in 1:n_tris
+                ray_confirmed[i] && continue
+                sum_h = 0.0f0
+                w_sum = 0.0f0
+                for ptr in offsets[i]:(offsets[i + 1] - Int32(1))
+                    nb = Int(neighbors[ptr])
+                    h_nb = thickness[nb]
+                    (isfinite(h_nb) && h_nb > 0.0f0) || continue
+                    w = ray_confirmed[nb] ? 2.0f0 : 1.0f0
+                    sum_h += w * h_nb
+                    w_sum += w
+                end
+                if w_sum > 0.0f0
+                    buf[i] = sum_h / w_sum
+                end
+            end
+            thickness .= buf
+        end
+    end
+
+    return nothing
 end
 
 
