@@ -19,7 +19,7 @@ using Adapt
 using NativeFileDialog
 using JLD2
 using WriteVTK
-
+using NearestNeighbors
 
 include("typedefs.jl") #types
 
