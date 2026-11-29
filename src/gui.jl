@@ -851,7 +851,7 @@ function setup_fot_probe_3d!(state::AppState)
     probe_pts = @lift([$(state.fot_probe_pos)])
     probe_radius = @lift(max(1.6f0 * Float32($(state.voxeldata).voxel_spacing[1]), 1.2f0))
     probe_color = @lift(
-        $(state.hovered_fot_probe) ? RGBAf(0.10, 0.55, 1.0, 0.80) : RGBAf(0.15, 0.45, 0.95, 0.52)
+        $(state.hovered_fot_probe) ? RGBAf(1.0, 0.15, 0.90, 0.96) : RGBAf(0.92, 0.0, 0.72, 0.82)
     )
 
     state.fot_probe_plot = meshscatter!(
@@ -1910,20 +1910,6 @@ function build_fot_profile_panel!(state::AppState, overlays_card_rect::Observabl
         ylims!(ax, -0.02f0, 1.02f0)
     end
 
-    # # Centerline marker at core (z = 0)
-    # vlines!(ax, [0.0f0]; color = RGBAf(0.4, 0.4, 0.45, 0.45), linestyle = :dash, linewidth = 1.0)
-
-    # lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a11); color = RGBf(0.85, 0.20, 0.20), linewidth = 1.8)
-    # lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a22); color = RGBf(0.16, 0.62, 0.28), linewidth = 1.8)
-    # lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a33); color = RGBf(0.18, 0.42, 0.88), linewidth = 1.8)
-
-    # set_overdraw_recursive!(ax.scene)
-    # set_overdraw_recursive!(ax.blockscene)
-
-    # on(state.show_fot_probe; update = true) do vis
-    #     set_axis_visible!(ax, vis)
-    # end
-    # Centerline marker at core (z = 0)
     p_core = vlines!(ax, [0.0f0]; color = RGBAf(0.4, 0.4, 0.45, 0.45), linestyle = :dash, linewidth = 1.0)
 
     p_a11 = lines!(ax, @lift($(profile_data).z), @lift($(profile_data).a11); color = RGBf(0.85, 0.20, 0.20), linewidth = 1.8)
