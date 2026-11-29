@@ -261,3 +261,307 @@ function first_triangle_centroid(md::MeshData)
     f1 = first(faces)
     return Point3f((verts[f1[1]] + verts[f1[2]] + verts[f1[3]]) / 3.0f0)
 end
+
+
+"""
+    build_surface_streamlines(
+                md::MeshData,
+                st,
+                itp,
+                dx::Float32;
+                sep_dist::Float32 = 2.2f0 * dx,
+                step_size::Float32 = 0.45f0 * dx,
+                max_steps_per_dir::Int = 160,
+                smooth_iters::Int = 3,
+            )::Vector{Point3f}
+
+Traces evenly-spaced, non-overlapping surface streamlines across `md.mesh` using
+`md.adj` (CSR triangle adjacency) and a vertex-smoothed tangent flow field.
+Returns interleaved segment endpoints `[p0, p1, p2, p3, ...]` for `linesegments!`.
+"""
+function build_surface_streamlines(
+                md::MeshData,
+                st,
+                itp,
+                dx::Float32;
+                sep_dist::Float32 = 2.2f0 * dx,
+                step_size::Float32 = 0.45f0 * dx,
+                max_steps_per_dir::Int = 160,
+                smooth_iters::Int = 3,
+            )::Vector{Point3f}
+    pts = Point3f[]
+    m = md.mesh
+    coords = GeometryBasics.coordinates(m)
+    faces  = GeometryBasics.faces(m)
+    n_verts = length(coords)
+    n_tris  = length(faces)
+    (n_verts == 0 || n_tris == 0 || length(st.flow_dir) != n_tris) && return pts
+    size(itp.W, 1) == n_verts && size(itp.W, 2) == n_tris || return pts
+
+    # 1. Compute unit vertex normals and interpolate `flow_dir` onto vertices
+    v_norm = zeros(Vec3f, n_verts)
+    @inbounds for i in 1:n_tris
+        f = faces[i]
+        i1, i2, i3 = f
+        p1, p2, p3 = Vec3f(coords[i1]), Vec3f(coords[i2]), Vec3f(coords[i3])
+        fn = cross(p2 - p1, p3 - p1)
+        v_norm[i1] += fn
+        v_norm[i2] += fn
+        v_norm[i3] += fn
+    end
+    @inbounds for v in 1:n_verts
+        nl = norm(v_norm[v])
+        v_norm[v] = nl > 1f-6 ? (v_norm[v] / nl) : Vec3f(0, 0, 1)
+    end
+
+    fx = itp(zeros(Float32, n_verts), Float32[u[1] for u in st.flow_dir])
+    fy = itp(zeros(Float32, n_verts), Float32[u[2] for u in st.flow_dir])
+    fz = itp(zeros(Float32, n_verts), Float32[u[3] for u in st.flow_dir])
+
+    v_dir = Vector{Vec3f}(undef, n_verts)
+    @inbounds for v in 1:n_verts
+        n = v_norm[v]
+        u = Vec3f(fx[v], fy[v], fz[v])
+        u_tan = u - dot(u, n) * n
+        ul = norm(u_tan)
+        v_dir[v] = ul > 1f-5 ? (u_tan / ul) : Vec3f(0, 0, 0)
+    end
+
+    # Graph-smooth vertex tangent vectors to remove voxel-staircase jitter
+    if smooth_iters > 0
+        v_buf = similar(v_dir)
+        for _ in 1:smooth_iters
+            fill!(v_buf, Vec3f(0, 0, 0))
+            @inbounds for i in 1:n_tris
+                
+                i1, i2, i3 = faces[i]
+                u1, u2, u3 = v_dir[i1], v_dir[i2], v_dir[i3]
+                v_buf[i1] += u2 + u3
+                v_buf[i2] += u1 + u3
+                v_buf[i3] += u1 + u2
+            end
+            @inbounds for v in 1:n_verts
+                n = v_norm[v]
+                u = 2.0f0 * v_dir[v] + v_buf[v]
+                u_tan = u - dot(u, n) * n
+                ul = norm(u_tan)
+                v_dir[v] = ul > 1f-5 ? (u_tan / ul) : v_dir[v]
+            end
+        end
+    end
+
+    # 2. Spatial occupancy grid enforcing even `sep_dist` spacing
+    inv_cell = 1.0f0 / sep_dist
+    seed_r2  = (0.95f0 * sep_dist)^2
+    stop_r2  = (0.55f0 * sep_dist)^2
+    normal_offset = 0.08f0 * dx
+
+    occ_grid = Dict{NTuple{3, Int}, Vector{Tuple{Point3f, Vec3f, Int}}}()
+    sizehint!(occ_grid, n_tris ÷ 2)
+
+    @inline function cell_key(p::Point3f)
+        (floor(Int, p[1] * inv_cell), floor(Int, p[2] * inv_cell), floor(Int, p[3] * inv_cell))
+    end
+
+    @inline function is_too_close(p::Point3f, n::Vec3f, r2::Float32, ignore_line::Int)
+        ck = cell_key(p)
+        for dz in -1:1, dy in -1:1, dx_i in -1:1
+            bucket = get(occ_grid, (ck[1] + dx_i, ck[2] + dy, ck[3] + dz), nothing)
+            bucket === nothing && continue
+            @inbounds for (q, nq, lid) in bucket
+                lid == ignore_line && continue
+                dot(n, nq) > 0.65f0 || continue
+                sum(abs2, p - q) < r2 && return true
+            end
+        end
+        return false
+    end
+
+    @inline function register_point!(p::Point3f, n::Vec3f, line_id::Int)
+        ck = cell_key(p)
+        bucket = get!(Vector{Tuple{Point3f, Vec3f, Int}}, occ_grid, ck)
+        push!(bucket, (p, n, line_id))
+    end
+
+    offsets   = md.adj.offsets
+    neighbors = md.adj.neighbors
+    centroids = st.centroids
+    normals   = st.normals
+    weld_mask = st.masks.weld_lines
+    air_mask  = st.masks.air_traps
+
+    # Helper: find adjacent triangle across opposite edge (va, vb) using `md.adj`
+    @inline function step_across_edge(tri_idx, va, vb)::Int
+        @inbounds for ptr in offsets[tri_idx]:(offsets[tri_idx + 1] - Int32(1))
+            nb = Int(neighbors[ptr])
+            f_nb = faces[nb]
+            n1, n2, n3 = f_nb
+            has_a = (n1 == va) || (n2 == va) || (n3 == va)
+            has_b = (n1 == vb) || (n2 == vb) || (n3 == vb)
+            (has_a && has_b) && return nb
+        end
+        return 0
+    end
+
+    # Helper: Cartesian -> Barycentric coordinates in triangle `tri_idx`
+    @inline function barycentric_coords(tri_idx::Int, p::Vec3f)::Vec3f
+        f = faces[tri_idx]
+        p1 = Vec3f(coords[f[1]])
+        p2 = Vec3f(coords[f[2]])
+        p3 = Vec3f(coords[f[3]])
+        v0 = p2 - p1
+        v1 = p3 - p1
+        v2 = p - p1
+        d00 = dot(v0, v0)
+        d01 = dot(v0, v1)
+        d11 = dot(v1, v1)
+        d20 = dot(v2, v0)
+        d21 = dot(v2, v1)
+        denom = d00 * d11 - d01 * d01
+        abs(denom) > 1f-12 || return Vec3f(1f0/3f0, 1f0/3f0, 1f0/3f0)
+        v = (d11 * d20 - d01 * d21) / denom
+        w = (d00 * d21 - d01 * d20) / denom
+        u = 1.0f0 - v - w
+        return Vec3f(u, v, w)
+    end
+
+    # Trace one streamline arm (+1.0f0 downstream or -1.0f0 upstream)
+    function trace_arm!(arm_pts::Vector{Point3f}, start_tri::Int, start_p::Vec3f, sign_dir::Float32, line_id::Int)
+        tri = start_tri
+        p   = start_p
+        n_cur = Vec3f(normals[tri])
+        push!(arm_pts, Point3f(p + normal_offset * n_cur))
+
+        for step in 1:max_steps_per_dir
+            (weld_mask[tri] || air_mask[tri]) && break
+
+            f = faces[tri]
+            i1, i2, i3 = f
+            p1, p2, p3 = Vec3f(coords[i1]), Vec3f(coords[i2]), Vec3f(coords[i3])
+            n_cur = Vec3f(normals[tri])
+
+            lam = barycentric_coords(tri, p)
+            u_raw = lam[1] * v_dir[i1] + lam[2] * v_dir[i2] + lam[3] * v_dir[i3]
+            u_tan = u_raw - dot(u_raw, n_cur) * n_cur
+            ul = norm(u_tan)
+            ul > 1f-4 || break
+            dir = (sign_dir / ul) * u_tan
+
+            # Advance up to `step_size`, crossing triangle edges if needed
+            rem_dist = step_size
+            crossed_ok = true
+            sub_guard = 0
+
+            while rem_dist > 1f-6 && sub_guard < 8
+                sub_guard += 1
+                f = faces[tri]
+                i1, i2, i3 = f
+                p1, p2, p3 = Vec3f(coords[i1]), Vec3f(coords[i2]), Vec3f(coords[i3])
+                n_cur = Vec3f(normals[tri])
+
+                dir_tan = dir - dot(dir, n_cur) * n_cur
+                dl = norm(dir_tan)
+                if dl <= 1f-5
+                    crossed_ok = false
+                    break
+                end
+                dir = dir_tan / dl
+
+                p_next = p + rem_dist * dir
+                lam_next = barycentric_coords(tri, p_next)
+
+                # Check if `p_next` stays inside `tri`
+                min_lam = min(lam_next[1], lam_next[2], lam_next[3])
+                if min_lam >= -1f-4
+                    # Project onto triangle plane to eliminate drift
+                    p = p_next - dot(p_next - p1, n_cur) * n_cur
+                    rem_dist = 0.0f0
+                else
+                    # Find first exited edge (most negative barycentric coordinate)
+                    lam_cur = barycentric_coords(tri, p)
+                    best_t = 1.0f0
+                    exit_edge = 0
+                    for e in 1:3
+                        d_lam = lam_next[e] - lam_cur[e]
+                        if d_lam < -1f-6
+                            t_edge = clamp(-lam_cur[e] / d_lam, 0.0f0, 1.0f0)
+                            if t_edge < best_t
+                                best_t = t_edge
+                                exit_edge = e
+                            end
+                        end
+                    end
+
+                    p_edge = p + best_t * rem_dist * dir
+                    rem_dist *= (1.0f0 - best_t)
+
+                    va, vb = if exit_edge == 1
+                        (i2, i3)
+                    elseif exit_edge == 2
+                        (i3, i1)
+                    else
+                        (i1, i2)
+                    end
+                    # @info "tri, $tri", "va, $va", "vb $vb"
+                    nb_tri = step_across_edge(tri, va, vb)
+                    if nb_tri == 0
+                        p = p_edge
+                        crossed_ok = false
+                        break
+                    end
+                    tri = nb_tri
+                    p = p_edge
+                end
+            end
+
+            n_cur = Vec3f(normals[tri])
+            p_vis = Point3f(p + normal_offset * n_cur)
+
+            # Stop if approaching another existing streamline (allow initial steps near seed)
+            if step > 2 && is_too_close(p_vis, n_cur, stop_r2, line_id)
+                break
+            end
+
+            push!(arm_pts, p_vis)
+            register_point!(p_vis, n_cur, line_id)
+            crossed_ok || break
+        end
+    end
+
+    # 3. Order seed candidates from earliest fill time to latest so streamlines originate cleanly from gates
+    seed_order = sortperm(st.fill_time)
+    fwd_pts = Point3f[]
+    bwd_pts = Point3f[]
+    line_id = 0
+
+    @inbounds for tri in seed_order
+        sum(abs2, st.flow_dir[tri]) > 1f-6 || continue
+        (weld_mask[tri] || air_mask[tri]) && continue
+
+        n0 = Vec3f(normals[tri])
+        c0 = Vec3f(centroids[tri])
+        p0_vis = Point3f(c0 + normal_offset * n0)
+
+        is_too_close(p0_vis, n0, seed_r2, 0) && continue
+
+        line_id += 1
+        register_point!(p0_vis, n0, line_id)
+
+        empty!(fwd_pts)
+        empty!(bwd_pts)
+        trace_arm!(fwd_pts, tri, c0,  1.0f0, line_id)
+        trace_arm!(bwd_pts, tri, c0, -1.0f0, line_id)
+
+        # Emit backward arm (reversed) + forward arm as `linesegments!` pairs
+        for k in length(bwd_pts):-1:2
+            push!(pts, bwd_pts[k])
+            push!(pts, bwd_pts[k - 1])
+        end
+        for k in 1:(length(fwd_pts) - 1)
+            push!(pts, fwd_pts[k])
+            push!(pts, fwd_pts[k + 1])
+        end
+    end
+
+    return pts
+end

@@ -956,30 +956,22 @@ end
 function setup_diagnostic_overlays_3d!(state::AppState)
     lscene = state.lscene
 
-    flow_segments = lift(state.stats, state.voxeldata, state.show_flow_dirs, state.flow_line_half_len) do st, vd, visible, half_len
-        pts = Point3f[]
-        visible || return pts
-
+    flow_segments = lift(
+        state.meshdata,
+        state.stats,
+        state.vertex_itp_f32,
+        state.voxeldata,
+        state.show_flow_dirs,
+    ) do md, st, itp, vd, visible
+        visible || return Point3f[]
         dx = Float32(vd.voxel_spacing[1])
-        normal_offset = 0.08f0 * dx
-        centroids = st.centroids
-        normals   = st.normals
-        flow_dirs = st.flow_dir
-
-        sizehint!(pts, 2 * length(centroids))
-        @inbounds for i in eachindex(centroids)
-            u = flow_dirs[i]
-            u_norm2 = sum(abs2, u)
-            u_norm2 > 1f-6 || continue
-
-            p_mid = Point3f(centroids[i] + normal_offset * normals[i])
-            step_vec = Vec3f((half_len / sqrt(u_norm2)) * u)
-            push!(pts, p_mid - step_vec)
-            push!(pts, p_mid + step_vec)
-        end
-
-        align_flow_segments!(pts, st, dx; n_iters = 7)
-        return pts
+        return build_surface_streamlines(
+            md, st, itp, dx;
+            sep_dist = 1.5f0 * dx,
+            step_size = 0.45f0 * dx,
+            max_steps_per_dir = 160,
+            smooth_iters = 3,
+        )
     end
 
     linesegments!(
