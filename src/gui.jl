@@ -392,12 +392,15 @@ function init_app_state()::AppState
     fot_probe_tri = Observable(init_probe_tri)
     fot_probe_pos = Observable(init_probe_pos)
 
-
+    status_label_text = Observable("Ready")
     stats = map!(Observable{Any}(), meshdata, voxeldata, solver_gates, voxel_confirmed) do md, vd, gts, confirmed
         confirmed || return last_stats[]
+        t0 = time()
         sol = solve_eikonal_fim_ka(vd, gts)
         res_stats = project_voxel_to_mesh_triangles(md, vd, sol)
         last_stats[] = res_stats
+        dt_ms = round(Int, (time() - t0) * 1000)
+        status_label_text[] = "Solved flow & projected stats in $(dt_ms) ms"
         return res_stats
     end
 
@@ -516,7 +519,7 @@ function init_app_state()::AppState
         vertex_fot         = vertex_fot,
         fot_probe_pos      = fot_probe_pos,
         fot_probe_tri      = fot_probe_tri,
-
+        status_label_text  = status_label_text, 
     )
 
     on(state.meshdata) do md
@@ -1427,32 +1430,34 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
 
     on(btn_remesh_cad.clicks) do _
         state.is_cad_file[] || return
+        
         es = tryparse(Float64, strip(tb_elem_size.stored_string[]))
         mc = tryparse(Float64, strip(tb_min_curv.stored_string[]))
         es !== nothing && es > 0 && (state.cad_elem_size[] = es)
         mc !== nothing && mc > 0 && (state.cad_min_curv[] = mc)
 
         state.voxel_confirmed[] = false
-        state.status_label_text[] = "Loading CAD file and remeshing!"
+        set_status!(state, "Remeshing CAD to elem size $es, min curvature size $mc")
         state.meshdata[] = load_step_mesh_as_surface(
             state.current_filepath[];
             target_element_size = state.cad_elem_size[],
             min_curvature_size = state.cad_min_curv[],
             min_circle_points = state.cad_circle_pts[],
         )
-        state.status_label_text[] = "CAD file loaded!"
+        set_status!(state, "Remeshed CAD!")
     end
 
     on(btn_remesh_mesh.clicks) do _
         es = tryparse(Float64, strip(tb_elem_size.stored_string[]))
         es !== nothing && es > 0 && (state.cad_elem_size[] = es)
 
-        state.status_label_text[] = "Remeshing..."
+        set_status!(state, "Remeshing mesh to elem size $es")
         remeshed_surf = remesh_surface_gmsh(
             state.meshdata[].mesh;
             target_size = state.cad_elem_size[],
         )
         state.voxel_confirmed[] = false
+        set_status!(state, "Remeshed mesh!")
         state.meshdata[] = MeshData(remeshed_surf)
     end
 
@@ -1465,21 +1470,35 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
             state.current_filepath[] = filepath
             state.is_cad_file[] = true
             state.voxel_confirmed[] = false
-            state.status_label_text[] = "Loading CAD file!"
-            @info "filename $filepath"
-            state.meshdata[] = load_step_mesh_as_surface(
-                filepath;
-                target_element_size = state.cad_elem_size[],
-                min_curvature_size = state.cad_min_curv[],
-                min_circle_points = state.cad_circle_pts[],
-            )
-            
+            set_status!(state, "Meshing CAD file $(basename(filepath))...")
+
+            md = load_step_mesh_as_surface(
+            filepath;
+            target_element_size = state.cad_elem_size[],
+            min_curvature_size = state.cad_min_curv[],
+            min_circle_points = state.cad_circle_pts[],
+        )
+        n_v = length(GeometryBasics.coordinates(md.mesh))
+        n_f = length(GeometryBasics.faces(md.mesh))
+        set_status!(state, "Voxelizing mesh (V = $n_v, F = $n_f)...")
+
+        state.meshdata[] = md
+        nx, ny, nz = size(state.voxeldata[].grid)
+        set_status!(state, "Ready — Mesh (V = $n_v, F = $n_f) | Voxels ($nx × $ny × $nz)"; flush = false)    
         elseif ext in MESH_EXTS
             state.current_filepath[] = filepath
             state.is_cad_file[] = false
             state.voxel_confirmed[] = false
-            state.status_label_text[] = "Loading mesh file!"
-            state.meshdata[] = MeshData(filepath)
+            set_status!(state, "Loading mesh $(basename(filepath))...")
+
+            md = MeshData(filepath)
+            n_v = length(GeometryBasics.coordinates(md.mesh))
+            n_f = length(GeometryBasics.faces(md.mesh))
+            set_status!(state, "Voxelizing mesh (V = $n_v, F = $n_f)...")
+
+            state.meshdata[] = md
+            nx, ny, nz = size(state.voxeldata[].grid)
+            set_status!(state, "Ready — Mesh (V = $n_v, F = $n_f) | Voxels ($nx × $ny × $nz)"; flush = false)
         end
     end
 
@@ -2070,7 +2089,7 @@ function build_status_label!(state::AppState)
     
     text!(
         sc,
-        @lift(Point2f($status_label_card.origin[1] + text_margin + div($status_label_card.widths[1],2), 
+        @lift(Point2f($status_label_card.origin[1] + div($status_label_card.widths[1],2), 
                       $status_label_card.origin[2] + div($status_label_card.widths[2], 2)));
             text = state.status_label_text, 
                     fontsize = 13, 
@@ -2081,26 +2100,31 @@ function build_status_label!(state::AppState)
                     overdraw = true,
         )
 
-
-    on(state.meshdata) do md
-        num_verts = md.mesh.position |> length
-        num_faces = md.mesh.faces |> length
-        state.status_label_text[] = "MeshData finished (V = $num_verts, F = $num_faces)"
-    end
-
-    on(state.voxeldata) do vd
-        res = vd.grid |> size
-        nx, ny, nz = res
-        state.status_label_text[] = "Mesh voxelized (Res = $nx x $ny x $nz)"
-    end
-
-    on(state.stats) do st
-        state.status_label_text[] = "Computed stats!"
-    end
-
-
-
 end
+
+
+"""
+    set_status!(state::AppState, msg::AbstractString; flush::Bool = true)
+
+Updates the top status bar immediately and, when `flush = true` on the main thread,
+forces GLMakie to render one frame so the message appears before blocking work starts.
+"""
+function set_status!(state::AppState, msg::AbstractString; flush::Bool = true)
+    state.status_label_text[] = String(msg)
+    if flush && current_task() === Base.roottask
+        screen = Makie.getscreen(state.fig.scene)
+        if screen !== nothing
+            try
+                Makie.render_frame(screen)
+            catch
+            end
+        end
+        yield()
+    end
+    return nothing
+end
+
+
 
 ###SAVE & LOAD
 
@@ -2174,7 +2198,6 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
     on(btn_load.clicks) do _
         filepath = pick_file(; filterlist = "jld, jld2")
         (isempty(filepath) || !isfile(filepath)) && return
-        # lowercase(splitext(filepath)[2]) == ".jld2" || return
 
         try
             raw_dict = load_project_dict(filepath)
@@ -2186,7 +2209,9 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
     end
 
     on(btn_export.clicks) do _
+        set_status!(state, "Exporting $(uppercase(string(format)))...")
         format = menu_export_format.selection[]
+        filepath = ""
         if format==:vtu
             filepath = save_file(; filterlist = "vtu")
             isempty(filepath) && return
@@ -2224,8 +2249,9 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
 
             end
         end
+        set_status!(state, "Exported to $(basename(filepath))"; flush = false)
     end
-        
+    
     return card_rect
 end
 
