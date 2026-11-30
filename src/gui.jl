@@ -819,7 +819,7 @@ function setup_3d_scene!(state::AppState)
         color = RGBAf(0.12, 0.12, 0.15, 0.55),
         linewidth = 0.8,
         transparency = true,
-        depth_shift = -1f-4,
+        # depth_shift = -1f-4,
         inspectable = false,
         visible = state.show_wireframe,
     )
