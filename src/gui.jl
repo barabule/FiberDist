@@ -77,6 +77,8 @@ Base.@kwdef mutable struct AppState
     hovered_fot_probe::Observable{Bool} = Observable(false) # Probe hover state
     dragging_fot_probe::Base.RefValue{Bool} = Ref(false)    # Probe drag active
     fot_probe_plot::Any = nothing
+
+    status_label_text = Observable("Ready")                      # feedback from the app
 end
 
 const CAD_EXTS  = Set([".step", ".stp", ".iges", ".igs", ".brep"])
@@ -819,7 +821,6 @@ function setup_3d_scene!(state::AppState)
         color = RGBAf(0.12, 0.12, 0.15, 0.55),
         linewidth = 0.8,
         transparency = true,
-        # depth_shift = -1f-4,
         inspectable = false,
         visible = state.show_wireframe,
     )
@@ -1432,18 +1433,21 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
         mc !== nothing && mc > 0 && (state.cad_min_curv[] = mc)
 
         state.voxel_confirmed[] = false
+        state.status_label_text[] = "Loading CAD file and remeshing!"
         state.meshdata[] = load_step_mesh_as_surface(
             state.current_filepath[];
             target_element_size = state.cad_elem_size[],
             min_curvature_size = state.cad_min_curv[],
             min_circle_points = state.cad_circle_pts[],
         )
+        state.status_label_text[] = "CAD file loaded!"
     end
 
     on(btn_remesh_mesh.clicks) do _
         es = tryparse(Float64, strip(tb_elem_size.stored_string[]))
         es !== nothing && es > 0 && (state.cad_elem_size[] = es)
 
+        state.status_label_text[] = "Remeshing..."
         remeshed_surf = remesh_surface_gmsh(
             state.meshdata[].mesh;
             target_size = state.cad_elem_size[],
@@ -1461,6 +1465,7 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
             state.current_filepath[] = filepath
             state.is_cad_file[] = true
             state.voxel_confirmed[] = false
+            state.status_label_text[] = "Loading CAD file!"
             @info "filename $filepath"
             state.meshdata[] = load_step_mesh_as_surface(
                 filepath;
@@ -1468,11 +1473,12 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
                 min_curvature_size = state.cad_min_curv[],
                 min_circle_points = state.cad_circle_pts[],
             )
-            @info "meshdata triggered"
+            
         elseif ext in MESH_EXTS
             state.current_filepath[] = filepath
             state.is_cad_file[] = false
             state.voxel_confirmed[] = false
+            state.status_label_text[] = "Loading mesh file!"
             state.meshdata[] = MeshData(filepath)
         end
     end
@@ -1738,6 +1744,7 @@ function build_timeline_panel!(state::AppState)
     end
 end
 
+
 function build_overlays_panel!(state::AppState, cb_card_rect::Observable{Rect2f}, card_w::Int)
     sc = state.overlay_scene
     panel_w = card_w
@@ -1941,7 +1948,7 @@ end
 
 function build_material_selector!(state::AppState)
     panel_size = Vec2f(540, 42)
-    top_margin = 14f0
+    top_margin = 40f0
     sc = state.overlay_scene
 
     mat_selector_panel = lift(state.lscene.scene.viewport) do vp
@@ -2041,6 +2048,59 @@ function build_material_selector!(state::AppState)
     return mat_selector_panel
 end
 
+### STATUS LABEL
+
+
+function build_status_label!(state::AppState) 
+    sc = state.overlay_scene
+    panel_size = Vec2f(800, 22)
+    top_margin = 14f0
+    sc = state.overlay_scene
+
+    status_label_card = lift(state.lscene.scene.viewport) do vp
+        o = vp.origin
+        w = vp.widths
+        origin = Point2f(o[1] + (w[1] - panel_size[1]) / 2, o[2] + w[2] - panel_size[2] - top_margin)
+        Rect2f(origin, panel_size)
+    end
+    draw_panel_card!(sc, status_label_card; alpha = 0.90)
+    text_margin = 16
+    
+    
+    text!(
+        sc,
+        @lift(Point2f($status_label_card.origin[1] + text_margin + div($status_label_card.widths[1],2), 
+                      $status_label_card.origin[2] + div($status_label_card.widths[2], 2)));
+            text = state.status_label_text, 
+                    fontsize = 13, 
+                    space = :pixel,
+                    font = :italic, 
+                    color = :gray15,
+                    align = (:center, :center), 
+                    overdraw = true,
+        )
+
+
+    on(state.meshdata) do md
+        num_verts = md.mesh.position |> length
+        num_faces = md.mesh.faces |> length
+        state.status_label_text[] = "MeshData finished (V = $num_verts, F = $num_faces)"
+    end
+
+    on(state.voxeldata) do vd
+        res = vd.grid |> size
+        nx, ny, nz = res
+        state.status_label_text[] = "Mesh voxelized (Res = $nx x $ny x $nz)"
+    end
+
+    on(state.stats) do st
+        state.status_label_text[] = "Computed stats!"
+    end
+
+
+
+end
+
 ###SAVE & LOAD
 
 function build_save_load_panel!(state::AppState)
@@ -2079,22 +2139,25 @@ function build_save_load_panel!(state::AppState)
     on(btn_save.clicks) do _
         filepath = save_file(; filterlist = "jld2")
         isempty(filepath) && return
-
-        if lowercase(splitext(filepath)[2]) != ".jld2"
+        @info "filepath in btn $filepath" # this usually has the extension already...
+        hasextension = endswith.(lowercase(filepath), (".jld", ".jld2")) |> any
+        if !hasextension
             filepath *= ".jld2"
         end
+        
 
         try
-            save_project_dict(filepath, project_to_dict(state))
+            fn = save_project_dict(filepath, project_to_dict(state))
+            @info fn
         catch err
             @warn "Failed to save project file" filepath exception = (err, catch_backtrace())
         end
     end
 
     on(btn_load.clicks) do _
-        filepath = pick_file(; filterlist = "jld2")
+        filepath = pick_file(; filterlist = "jld, jld2")
         (isempty(filepath) || !isfile(filepath)) && return
-        lowercase(splitext(filepath)[2]) == ".jld2" || return
+        # lowercase(splitext(filepath)[2]) == ".jld2" || return
 
         try
             raw_dict = load_project_dict(filepath)
@@ -2177,6 +2240,7 @@ function build_hud!(state::AppState)
     build_timeline_panel!(state)
     build_material_selector!(state)
     build_save_load_panel!(state)
+    build_status_label!(state)
 end
 
 

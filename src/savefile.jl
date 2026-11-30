@@ -113,6 +113,7 @@ end
 ##Generic storage and retrieval
 
 function save_project_dict(filepath::AbstractString, data::AbstractDict)
+    # @info "filepath in save func : $filepath"
     jldopen(filepath, "w"; compress = true) do file
         file["project"] = Dict{String, Any}(data)
     end
