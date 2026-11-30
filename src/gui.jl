@@ -974,7 +974,7 @@ function setup_diagnostic_overlays_3d!(state::AppState)
         dx = Float32(vd.voxel_spacing[1])
         return build_surface_streamlines(
             md, st, itp, dx;
-            sep_dist = 1.5f0 * dx,
+            sep_dist = 1.0f0 * dx,
             step_size = 0.45f0 * dx,
             max_steps_per_dir = 160,
             smooth_iters = 3,
@@ -1601,6 +1601,7 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
         end
         state.voxel_confirmed[] = true
     end
+    return vox_card_rect
 end
 
 function build_colorbar_panel!(state::AppState, card_w::Int)
@@ -2103,15 +2104,15 @@ end
 
 ###SAVE & LOAD
 
-function build_save_load_panel!(state::AppState)
+function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
     sc = state.overlay_scene
     panel_w = 240
-    panel_h = 46
+    panel_h = 80
     margin = 14
-
-    card_rect = lift(state.lscene.scene.viewport) do vp
-        x0 = vp.origin[1] + vp.widths[1] - panel_w - margin
-        y0 = vp.origin[2] + margin
+    
+    card_rect = lift(voxpanel) do vp
+        x0 = vp.origin[1]
+        y0 = vp.origin[2] - margin - panel_h
         Rect2f(x0, y0, panel_w, panel_h)
     end
     draw_panel_card!(sc, card_rect; alpha = 0.90)
@@ -2130,7 +2131,23 @@ function build_save_load_panel!(state::AppState)
 
     btn_save   = Button(gl[1, 1]; label = "Save",   fontsize = 11, tellwidth = false, tellheight = false)
     btn_load   = Button(gl[1, 2]; label = "Load",   fontsize = 11, tellwidth = false, tellheight = false)
-    btn_export = Button(gl[1, 3]; label = "Export", fontsize = 11, tellwidth = false, tellheight = false)
+    btn_export = Button(gl[2, 1]; label = "Export", fontsize = 11, tellwidth = false, tellheight = false)
+
+
+    opts_menu_export = zip(
+        ["Paraview VTU", "Text CSV", "Moldflow"],
+        [:vtu, :csv, :moldflow],
+    ) |> collect
+
+    menu_export_format = Menu(gl[2,2]; options = opts_menu_export, 
+                                        default = "Paraview VTU",
+                                        direction = :down,
+                                        fontsize = 11,
+                                        textpadding = (6,6,4,4),
+                                        tellwidth = false,
+                                        tellheight = false,
+                                        )
+
 
     for btn in (btn_save, btn_load, btn_export)
         set_overdraw_recursive!(btn.blockscene)
@@ -2169,20 +2186,38 @@ function build_save_load_panel!(state::AppState)
     end
 
     on(btn_export.clicks) do _
-        filepath = save_file(; filterlist = "vtu")
-        isempty(filepath) && return
+        format = menu_export_format.selection[]
+        if format==:vtu
+            filepath = save_file(; filterlist = "vtu")
+            isempty(filepath) && return
 
-        if lowercase(splitext(filepath)[2]) != ".vtu"
-            filepath *= ".vtu"
-        end
+            if lowercase(splitext(filepath)[2]) != ".vtu"
+                filepath *= ".vtu"
+            end
 
-        try
-            export_surface_vtu(filepath, state)
-        catch err
-            @warn "Failed to export VTU file" filepath exception = (err, catch_backtrace())
+            try
+                export_surface_vtu(filepath, state)
+            catch err
+                @warn "Failed to export VTU file" filepath exception = (err, catch_backtrace())
+            end
+        elseif format == :csv
+            filepath = save_file(;filterlist = "csv")
+            isempty(filepath) && return 
+
+            if lowercase(splitext(filepath)[2]) != ".csv"
+                filepath *= ".csv"
+            end
+
+            try
+                export_surface_to_csv(filepath, state) #TODO csv exporter
+            catch err
+                @warn "Failed to export to CSV" filepath exception = (err, catch_backtrace())
+            end
+        elseif format == :moldflow
+            
         end
     end
-
+        
     return card_rect
 end
 
@@ -2231,7 +2266,7 @@ function build_hud!(state::AppState)
     cb_card_w    = 140
 
     geom_rect = build_geometry_panel!(state, left_panel_w)
-    build_voxel_panel!(state, geom_rect, left_panel_w)
+    vox_panel_rect = build_voxel_panel!(state, geom_rect, left_panel_w)
 
     cb_rect       = build_colorbar_panel!(state, cb_card_w)
     overlays_rect = build_overlays_panel!(state, cb_rect, cb_card_w)
@@ -2239,7 +2274,7 @@ function build_hud!(state::AppState)
 
     build_timeline_panel!(state)
     build_material_selector!(state)
-    build_save_load_panel!(state)
+    build_save_load_panel!(state, vox_panel_rect)
     build_status_label!(state)
 end
 

@@ -213,3 +213,90 @@ function export_surface_vtu(
     return first(out_files)
 end
 
+
+
+### CSV File
+
+
+"""
+    export_surface_csv(filepath::AbstractString,
+                            src;
+                            per_face = true,
+                            include_all_fot_layers = true,
+                            )
+
+Writes a csv text file with per face layer data:
+-coordinates of layer centroid 
+-followed by full fiber orientation tensor (a11, a22, a33, a12, a23, a31)
+"""
+function export_surface_to_csv(filepath::AbstractString,
+                            src;
+                            include_all_fot_layers = true,
+                            )
+
+    md = _read_field(src.meshdata)
+
+    stats = _read_field(src.stats)
+    thickness = stats.thickness
+
+    tri_fot = _read_field(src.tri_fot)
+
+    faces = md.mesh.faces
+    verts = md.mesh.position
+
+    # LayeredFOT{T}(zeta, layers, shell_avg)
+    @assert length(faces) == size(tri_fot.layers)[2]
+    @assert length(faces) == length(stats.centroids)
+    
+
+    zeta = tri_fot.zeta #normalized coords
+    layers = tri_fot.layers
+    shell_avg = tri_fot.shell_avg
+
+
+    open(filepath, "w+") do io
+    
+        println(io, join(["X", "Y", "Z", "a11", "a22", "a33", "a12", "a23", "a31"], ","))
+        
+        for idx in eachindex(faces)
+             
+            C = stats.centroids[idx]
+            N = stats.normals[idx]
+
+            if include_all_fot_layers
+                for j in eachindex(zeta)
+                    P = C - zeta[j] * N * thickness[idx]
+                    
+                    a = layers[j, idx]
+                    __write_line(io, P, a)
+                    # return nothing
+                end
+            else #averaged
+                
+                a = shell_avg[idx]
+                __write_line(io, C, a)
+            end
+            
+        end
+    end
+    return nothing
+end
+
+
+function __write_line(io::IO, P, a)
+    X, Y, Z = P
+    a11 = get_a11(a)
+    a22 = get_a22(a)
+    a33 = get_a33(a)
+    a12 = get_a12(a)
+    a23 = get_a23(a)
+    a31 = get_a13(a)
+    line = [X, Y, Z, a11, a22, a33, a12, a23, a31] |> 
+                 (v)-> round.(v, digits = 8) .|> 
+                string |>
+                s -> join(s, ",")
+    # @info "line", line
+    println(io, line
+            )
+    nothing
+end
