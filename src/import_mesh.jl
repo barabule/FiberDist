@@ -1,6 +1,15 @@
 
 
-# 1. Load STEP and generate surface mesh via Gmsh
+
+"""
+    load_step_mesh_as_surface(filepath::AbstractString;
+            target_element_size = 2.0,
+            min_curvature_size = 1.0,
+            min_circle_points = 15,
+            )
+
+Loads the BREP geometry at the filepath into gmsh and meshes it with given parameters.
+"""
 function load_step_mesh_as_surface(filepath::AbstractString;
             target_element_size = 2.0,
             min_curvature_size = 1.0,
@@ -46,6 +55,81 @@ function load_step_mesh_as_surface(filepath::AbstractString;
     return (;nodes,
             elements) |> build_scene_bvh
 end
+
+
+"""
+    estimate_cad_mesh_sizes(
+        filepath::AbstractString;
+        diag_divisor::Real = 100.0,
+        curv_ratio::Real = 0.35,
+    ) -> NamedTuple{(:target_element_size, :min_curvature_size, :bbox_diag), Tuple{Float64, Float64, Float64}}
+
+Imports the CAD B-Rep via Gmsh OpenCASCADE without generating a mesh, computes the
+3D bounding-box diagonal, and returns clean rounded sizing parameters
+(`target_element_size = diag / diag_divisor`, `min_curvature_size = curv_ratio * target_element_size`).
+"""
+function estimate_cad_mesh_sizes(
+    filepath::AbstractString;
+    diag_divisor::Real = 100.0,
+    curv_ratio::Real = 0.35,
+)
+    was_initialized = gmsh.isInitialized() == 1
+    was_initialized || gmsh.initialize()
+    try
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("cad_bbox_probe")
+        gmsh.model.occ.importShapes(String(filepath))
+        gmsh.model.occ.synchronize()
+
+        xmin, ymin, zmin, xmax, ymax, zmax = gmsh.model.getBoundingBox(-1, -1)
+        diag = hypot(xmax - xmin, ymax - ymin, zmax - zmin)
+
+        if isfinite(diag) && diag > 0.0
+            elem_sz = round(diag / Float64(diag_divisor); sigdigits = 2)
+            min_sz  = round(Float64(curv_ratio) * elem_sz; sigdigits = 2)
+            return (
+                target_element_size = elem_sz,
+                min_curvature_size  = min_sz,
+                bbox_diag           = diag,
+            )
+        else
+            return (target_element_size = 1.0, min_curvature_size = 1.0, bbox_diag = 0.0)
+        end
+    finally
+        try
+            gmsh.model.remove()
+        catch
+        end
+        was_initialized || gmsh.finalize()
+    end
+end
+
+"""
+    estimate_mesh_target_size(md::MeshData; diag_divisor::Real = 100.0) -> Float64
+
+Computes a bounding-box-relative element size (`diag / diag_divisor`) for an existing
+discrete surface `MeshData`.
+"""
+function estimate_mesh_target_size(md::MeshData; diag_divisor::Real = 100.0)::Float64
+    verts = GeometryBasics.coordinates(md.mesh)
+    isempty(verts) && return 1.0
+
+    pmin = SVector{3, Float64}(Inf, Inf, Inf)
+    pmax = SVector{3, Float64}(-Inf, -Inf, -Inf)
+    @inbounds for v in verts
+        p = SVector{3, Float64}(v[1], v[2], v[3])
+        pmin = min.(pmin, p)
+        pmax = max.(pmax, p)
+    end
+    diag = norm(pmax - pmin)
+    return (isfinite(diag) && diag > 0.0) ? round(diag / Float64(diag_divisor); sigdigits = 2) : 1.0
+end
+
+
+
+
+
+
 
 # 2. Build Raycore BVH Acceleration Structure from Mesh
 function build_scene_bvh(data)

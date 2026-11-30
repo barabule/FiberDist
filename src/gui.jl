@@ -2209,8 +2209,8 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
     end
 
     on(btn_export.clicks) do _
-        set_status!(state, "Exporting $(uppercase(string(format)))...")
         format = menu_export_format.selection[]
+        set_status!(state, "Exporting $(uppercase(string(format)))...")
         filepath = ""
         if format==:vtu
             filepath = save_file(; filterlist = "vtu")
