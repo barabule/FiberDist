@@ -77,6 +77,7 @@ Base.@kwdef mutable struct AppState
     hovered_fot_probe::Observable{Bool} = Observable(false) # Probe hover state
     dragging_fot_probe::Base.RefValue{Bool} = Ref(false)    # Probe drag active
     fot_probe_plot::Any = nothing
+    fot_probe_radius::Observable{Float32} = Observable(1.0f0) #radius of the fot probe sphere
 
     status_label_text = Observable("Ready")                      # feedback from the app
 end
@@ -305,7 +306,7 @@ function is_near_fot_probe(state::AppState, mp)::Bool
     (state.voxel_confirmed[] && state.show_fot_probe[]) || return false
 
     dx = Float32(state.voxeldata[].voxel_spacing[1])
-    r_ball = max(1.6f0 * dx, 1.2f0)
+    r_ball = state.fot_probe_radius[]
     pos = state.fot_probe_pos[]
 
     vp_origin = Point2f(state.lscene.scene.viewport[].origin)
@@ -325,6 +326,13 @@ function is_near_fot_probe(state::AppState, mp)::Bool
 end
 
 
+function compute_probe_radius(md::MeshData; frac::Float32 = 0.015f0)::Float32
+    verts = GeometryBasics.coordinates(md.mesh)
+    isempty(verts) && return 1.0f0
+    bb = GeometryBasics.Rect3f(verts)
+    diag = norm(bb.widths)
+    return (isfinite(diag) && diag > 0.0f0) ? max(frac * diag, 0.25f0) : 1.0f0
+end
 
 # =============================================================================
 # 3. State Initialization & Reactive Data Pipeline
@@ -420,6 +428,7 @@ function init_app_state()::AppState
         return ft
     end
 
+    
     # Pre-resize `fill_time.val` BEFORE `mesh_plot` (priority = 0) reacts to `meshdata`
     on(meshdata; priority = 100) do md
         n_verts = length(md.mesh.position)
@@ -427,6 +436,8 @@ function init_app_state()::AppState
             fill_time.val = zeros(Float32, n_verts)
         end
     end
+
+    fot_probe_radius = lift(md -> compute_probe_radius(md; frac = 0.015f0), meshdata)
 
     t_max = lift(fill_time) do ft
         m = maximum(ft)
@@ -520,6 +531,7 @@ function init_app_state()::AppState
         vertex_fot         = vertex_fot,
         fot_probe_pos      = fot_probe_pos,
         fot_probe_tri      = fot_probe_tri,
+        fot_probe_radius   = fot_probe_radius,
         status_label_text  = status_label_text, 
     )
 
@@ -860,7 +872,7 @@ function setup_fot_probe_3d!(state::AppState)
     lscene = state.lscene
 
     probe_pts = @lift([$(state.fot_probe_pos)])
-    probe_radius = @lift(max(1.6f0 * Float32($(state.voxeldata).voxel_spacing[1]), 1.2f0))
+    
     probe_color = @lift(
         $(state.hovered_fot_probe) ? RGBAf(1.0, 0.15, 0.90, 0.96) : RGBAf(0.92, 0.0, 0.72, 0.82)
     )
@@ -869,7 +881,7 @@ function setup_fot_probe_3d!(state::AppState)
         lscene,
         probe_pts;
         marker = GeometryBasics.Sphere(Point3f(0), 1.0f0),
-        markersize = probe_radius,
+        markersize = state.fot_probe_radius,
         color = probe_color,
         transparency = true,
         shading = true,
