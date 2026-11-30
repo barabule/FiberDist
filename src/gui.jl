@@ -354,8 +354,9 @@ function init_app_state()::AppState
     current_filepath = Observable(default_step)
     is_cad_file      = Observable(true)
 
-    cad_elem_size  = Observable(1.0)
-    cad_min_curv   = Observable(1.0)
+    init_sizes     = estimate_cad_mesh_sizes(default_step; diag_divisor = 100.0)
+    cad_elem_size  = Observable(init_sizes.target_element_size)
+    cad_min_curv   = Observable(init_sizes.min_curvature_size)
     cad_circle_pts = Observable(15)
 
     meshdata = Observable{MeshData}(
@@ -1470,21 +1471,20 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
             state.current_filepath[] = filepath
             state.is_cad_file[] = true
             state.voxel_confirmed[] = false
-            set_status!(state, "Meshing CAD file $(basename(filepath))...")
+            set_status!(state, "Sizing & meshing $(basename(filepath))...")
 
-            md = load_step_mesh_as_surface(
-            filepath;
-            target_element_size = state.cad_elem_size[],
-            min_curvature_size = state.cad_min_curv[],
-            min_circle_points = state.cad_circle_pts[],
-        )
-        n_v = length(GeometryBasics.coordinates(md.mesh))
-        n_f = length(GeometryBasics.faces(md.mesh))
-        set_status!(state, "Voxelizing mesh (V = $n_v, F = $n_f)...")
+            sizes = estimate_cad_mesh_sizes(filepath; diag_divisor = 100.0)
+            state.cad_elem_size[] = sizes.target_element_size
+            state.cad_min_curv[]  = sizes.min_curvature_size
 
-        state.meshdata[] = md
-        nx, ny, nz = size(state.voxeldata[].grid)
-        set_status!(state, "Ready — Mesh (V = $n_v, F = $n_f) | Voxels ($nx × $ny × $nz)"; flush = false)    
+            state.meshdata[] = load_step_mesh_as_surface(
+                filepath;
+                target_element_size = state.cad_elem_size[],
+                min_curvature_size = state.cad_min_curv[],
+                min_circle_points = state.cad_circle_pts[],
+            )
+            set_status!(state, "CAD file loaded (elem size = $(state.cad_elem_size[]))"; flush = false)
+
         elseif ext in MESH_EXTS
             state.current_filepath[] = filepath
             state.is_cad_file[] = false
@@ -1492,13 +1492,9 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
             set_status!(state, "Loading mesh $(basename(filepath))...")
 
             md = MeshData(filepath)
-            n_v = length(GeometryBasics.coordinates(md.mesh))
-            n_f = length(GeometryBasics.faces(md.mesh))
-            set_status!(state, "Voxelizing mesh (V = $n_v, F = $n_f)...")
-
-            state.meshdata[] = md
-            nx, ny, nz = size(state.voxeldata[].grid)
-            set_status!(state, "Ready — Mesh (V = $n_v, F = $n_f) | Voxels ($nx × $ny × $nz)"; flush = false)
+            state.cad_elem_size[] = estimate_mesh_target_size(md; diag_divisor = 100.0)
+            state.meshdata[]      = md
+            set_status!(state, "Mesh file loaded!"; flush = false)
         end
     end
 
