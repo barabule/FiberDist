@@ -46,3 +46,8 @@ Raycore = "0.2.0"
 SparseArrays = "1.13.0"
 StaticArrays = "1.9.24"
 WriteVTK = "1.22.0"
+
+
+
+[apps.fiberdist]
+julia_flags = ["-t", "auto"]

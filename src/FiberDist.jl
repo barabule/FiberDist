@@ -43,14 +43,19 @@ include("exporter.jl") #stage V - export to different formats
 include("viz.jl") #extra viz
 include("gui.jl")
 
+function (@main)(ARGS)
+    @info "Starting FiberDist with $(Threads.nthreads()) threads"
+
+    fig = main()
+    display(fig)
+
+    # Keep the process alive until the user closes the GLMakie window
+    while isopen(fig.scene)
+        sleep(0.05)
+    end
+    return 0
+end
 
 
-# export SparseBrickGrid,
-#        build_sparse_bricks,
-#        compute_brick_edt!,
-#        solve_eikonal_sparse!,
-#        voxelize_and_solve_sparse,
-#        project_to_surface_sparse,
-#        query_sparse_point
 
 end # module FiberDist
