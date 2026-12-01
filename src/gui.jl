@@ -150,29 +150,6 @@ function set_axis_visible!(ax::Axis, data_plots, vis::Bool)
     ax.ylabelvisible[]       = vis
 end
 
-function pick_surface_point(state::AppState, mp)
-    vp = state.lscene.scene.viewport[]
-    u = 2.0f0 * (Float32(mp[1]) - Float32(vp.origin[1])) / Float32(vp.widths[1]) - 1.0f0
-    v = 2.0f0 * (Float32(mp[2]) - Float32(vp.origin[2])) / Float32(vp.widths[2]) - 1.0f0
-    (-1.0f0 <= u <= 1.0f0 && -1.0f0 <= v <= 1.0f0) || return nothing
-
-    inv_pv = inv(state.lscene.scene.camera.projectionview[])
-    p_near_h = inv_pv * Vec4f(u, v, -1.0f0, 1.0f0)
-    p_far_h  = inv_pv * Vec4f(u, v,  1.0f0, 1.0f0)
-
-    p_near = Point3f(p_near_h[1], p_near_h[2], p_near_h[3]) / p_near_h[4]
-    p_far  = Point3f(p_far_h[1],  p_far_h[2],  p_far_h[3])  / p_far_h[4]
-
-    ray_vec = p_far - p_near
-    ray_len = norm(ray_vec)
-    ray_len > 1f-6 || return nothing
-
-    ray = Raycore.Ray(o = p_near, d = SVector{3, Float32}(ray_vec / ray_len))
-    hit_found, _, distance, _, _ = Raycore.closest_hit(state.meshdata[].tlas, ray)
-    hit_found || return nothing
-
-    return p_near + Float32(distance) * (ray_vec / ray_len)
-end
 
 function find_near_gate(state::AppState, mp)
     gts = state.gates[]
@@ -299,7 +276,7 @@ function pick_surface_hit(state::AppState, mp)
     hit_pt = p_near + Float32(distance) * (ray_vec / ray_len)
     tri_idx = prim_idx.metadata #to get the tri id
     
-    return (point = hit_pt, tri_idx = tri_idx)
+    return (position = hit_pt, tri_idx = tri_idx)
 end
 
 function is_near_fot_probe(state::AppState, mp)::Bool
@@ -1158,7 +1135,7 @@ function register_interaction_handlers!(state::AppState)
         if state.dragging_fot_probe[] && ispressed(fig, Mouse.left)
             hit = pick_surface_hit(state, mp)
             if hit !== nothing
-                state.fot_probe_pos[] = hit.point
+                state.fot_probe_pos[] = hit.position
                 if state.fot_probe_tri[] != hit.tri_idx
                     state.fot_probe_tri[] = hit.tri_idx
                 end
@@ -1182,9 +1159,9 @@ function register_interaction_handlers!(state::AppState)
                     state.gate_moved[] = true
                 end
             else
-                new_pos = pick_surface_point(state, mp)
-                if new_pos !== nothing && sum(abs2, Point3f(old_g.position) - new_pos) > 1f-6
-                    gts[g_drag] = ValveGate(position = new_pos, open_time = old_g.open_time, radius = old_g.radius)
+                new_pos = pick_surface_hit(state, mp)
+                if new_pos !== nothing && sum(abs2, Point3f(old_g.position) - new_pos.position) > 1f-6
+                    gts[g_drag] = ValveGate(position = new_pos.position, open_time = old_g.open_time, radius = old_g.radius)
                     state.gates[] = gts
                     state.gate_moved[] = true
                 end
@@ -1209,12 +1186,12 @@ function register_interaction_handlers!(state::AppState)
     on(events(fig).mousebutton; priority = 15) do event
         if event.action == Mouse.press && event.button == Mouse.middle
             mp = events(fig).mouseposition[]
-            hit_pt = pick_surface_point(state, mp)
+            hit_pt = pick_surface_hit(state, mp)
             if hit_pt !== nothing
                 cam = cameracontrols(state.lscene.scene)
                 offset = cam.eyeposition[] - cam.lookat[]
-                cam.lookat[] = hit_pt
-                cam.eyeposition[] = hit_pt + offset
+                cam.lookat[] = hit_pt.position
+                cam.eyeposition[] = hit_pt.position + offset
                 update_cam!(state.lscene.scene, cam)
             end
         end
@@ -1229,11 +1206,11 @@ function register_interaction_handlers!(state::AppState)
 
         if event.key == Keyboard.a
             mp = events(fig).mouseposition[]
-            new_pos = pick_surface_point(state, mp)
+            new_pos = pick_surface_hit(state, mp)
             if new_pos !== nothing
                 gts = copy(state.gates[])
                 default_r = isempty(gts) ? Float32(state.voxeldata[].voxel_spacing[1]) : gts[end].radius
-                push!(gts, ValveGate(position = new_pos, open_time = 0.0f0, radius = default_r))
+                push!(gts, ValveGate(position = new_pos.position, open_time = 0.0f0, radius = default_r))
                 state.dragged_gate[] = 0
                 updated = with_computed_gate_delays(gts, state.voxeldata[])
                 state.gates[] = updated
