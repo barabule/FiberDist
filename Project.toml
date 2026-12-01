@@ -1,6 +1,6 @@
 name = "FiberDist"
 uuid = "fb809db5-e7a1-44f1-ae43-b14be2969534"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["barabule <werner.zanzinger@gmail.com>"]
 
 [deps]
