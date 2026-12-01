@@ -2,6 +2,9 @@
 Mold filling approximation tool, useful to quickly estimate fiber orientations, weld lines etc. from a CAD or surface mesh (eg stl, obj) file.
 It is not a substitute for a "proper" mold filling simulation (Cadmould, Moldflow etc), the usecase is for fast and interactive studies in the (pre-)design phase.
 
+# Installation
+The program can be installed as a Julia app via: "import Pgk; Pgk.Apps.add(path = "https://github.com/barabule/FiberDist.git")". Then you can launch it in the shell with "fiberdist". Make sure ~/.julia/bin is on your path.
+
 # Method
 Based on a Eikonal equation solver on a voxelization of the geometry, followed by a projection of the results (filltime + wallthickness) on the surface triangle centroids (2.5d semi-analytic approach). The filling time is proportional to the geodesic distance to the gates, hence the Eikonal equation. Local wall thickness is estimated on the voxel grid and influences the flow speed due to Hele-Shaw assumption v~ 4* t^2, where t is the local thickness.
 
