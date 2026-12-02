@@ -146,11 +146,10 @@ function export_surface_vtu(
                 vtk["Thickness", VTKCellData()] = Float32.(st.thickness)
             end
             if hasproperty(st, :masks)
-                if hasproperty(st.masks, :weld_lines) && length(st.masks.weld_lines) == n_tris
-                    vtk["WeldLines", VTKCellData()] = UInt8.(Bool.(st.masks.weld_lines))
-                end
-                if hasproperty(st.masks, :air_traps) && length(st.masks.air_traps) == n_tris
-                    vtk["AirTraps", VTKCellData()] = UInt8.(Bool.(st.masks.air_traps))
+                for (mask_sym, vtu_name) in ((:weld_lines, "WeldLines"), (:air_traps, "AirTraps"))
+                    hasproperty(st.masks, mask_sym) || continue
+                    raw = getproperty(st.masks, mask_sym)
+                    vtk[vtu_name, VTKCellData()] = UInt8.(_to_face_mask(raw, n_tris))
                 end
             end
         end
@@ -187,6 +186,19 @@ function export_surface_vtu(
                     vfd[i] = nrm > 1f-6 ? (vfd[i] / nrm) : zero(eltype(vfd))
                 end
                 vtk["FlowDirection", VTKPointData()] = _pack_vec3_matrix(vfd)
+            end
+        end
+
+        if _has_field(src, :stats)
+            st = _read_field(src.stats)
+            if hasproperty(st, :masks)
+                for (mask_sym, vtu_name) in ((:weld_lines, "WeldLines"), (:air_traps, "AirTraps"))
+                    hasproperty(st.masks, mask_sym) || continue
+                    raw = getproperty(st.masks, mask_sym)
+                    f_inds = raw isa AbstractVector{Bool} ? findall(raw) : raw
+                    v_inds = project_defects_to_vertices(md.mesh, f_inds)
+                    vtk[vtu_name, VTKPointData()] = UInt8.(_to_face_mask(v_inds, n_verts))
+                end
             end
         end
     end
@@ -308,21 +320,6 @@ function _format_fot6_line(a::FOT5, moldflow_voigt_order::Bool)::String
         # Matches _pack_fot6_matrix order: a11 a22 a33 a12 a23 a13
         return @sprintf("%.6e %.6e %.6e %.6e %.6e %.6e", a11, a22, a33, a12, a23, a13)
     end
-end
-
-function _mask_to_bool_vector(mask_or_indices, n_tris::Int)::Vector{Bool}
-    out = falses(n_tris)
-    if mask_or_indices isa AbstractVector{Bool}
-        len = min(length(mask_or_indices), n_tris)
-        @inbounds for i in 1:len
-            out[i] = mask_or_indices[i]
-        end
-    elseif mask_or_indices isa AbstractVector{<:Integer}
-        @inbounds for idx in mask_or_indices
-            1 <= idx <= n_tris && (out[idx] = true)
-        end
-    end
-    return out
 end
 
 function _full_thickness_layers(lfot::LayeredFOT, mirror_half_thickness::Bool)
@@ -554,7 +551,7 @@ function export_surface_moldflow(
                     (:air_traps,  "1660", "Air traps"),
                 )
                     hasproperty(st.masks, mask_sym) || continue
-                    mask_bool = _mask_to_bool_vector(getproperty(st.masks, mask_sym), n_tris)
+                    mask_bool = _to_face_mask(getproperty(st.masks, mask_sym), n_tris)
                     _write_xml_dataset(io, ds_id, ds_name, "Elemental", 1, n_tris) do i
                         println(io, "      <Item id=\"$i\">$(mask_bool[i] ? 1 : 0)</Item>")
                     end
