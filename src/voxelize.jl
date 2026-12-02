@@ -125,62 +125,107 @@ end
 Felzenszwalb-Huttenlocher 1D exact squared Euclidean distance transform in-place.
 Uses `Int64` 1D scratch buffers so `d[q] = diff^2 + f[v[k]]` can never overflow.
 """
-function edt_1d_parabolic!(
+edt_1d_parabolic!(
     f::Vector{Int64},
     d::Vector{Int64},
     v::Vector{Int32},
     z::Vector{Float64},
     n::Int,
     inf_sq::Int64
+) = edt_1d_parabolic_strided!(f, d, v, z, n, 1, inf_sq)
+
+function _edt_axis_sweep!(
+    r_sq::Array{UInt16, 3},
+    mask,
+    axis::Int,
+    stride::Int,
+    min_val::Int64,
+    inf_sq::Int64
 )
-    # Fast-path: if the entire 1D line has no boundary points, output stays inf_sq
-    has_boundary = false
-    @inbounds for q in 1:n
-        if f[q] < inf_sq
-            has_boundary = true
-            break
-        end
-    end
-    if !has_boundary
-        @inbounds for q in 1:n
-            d[q] = inf_sq
-        end
-        return nothing
-    end
+    nx, ny, nz = size(r_sq)
+    max_u16 = Int64(typemax(UInt16))
+    n_line  = axis == 2 ? ny : nz
+    n_outer = axis == 2 ? nz : ny
 
-    k = 1
-    @inbounds begin
-        v[1] = Int32(1)
-        z[1] = -Inf64
-        z[2] = Inf64
+    Threads.@threads for outer in 1:n_outer
+        f = Vector{Int64}(undef, n_line)
+        d = Vector{Int64}(undef, n_line)
+        v = Vector{Int32}(undef, n_line)
+        z = Vector{Float64}(undef, n_line + 1)
 
-        for q in 2:n
-            fq = Float64(f[q])
-            q2 = Float64(q * q)
-            vk = Int(v[k])
-            s = ((fq + q2) - Float64(f[vk] + vk * vk)) / Float64(2 * (q - vk))
-            while s <= z[k]
-                k -= 1
-                vk = Int(v[k])
-                s = ((fq + q2) - Float64(f[vk] + vk * vk)) / Float64(2 * (q - vk))
+        @inbounds for i in 1:nx
+            any_solid = false
+            for m in 1:n_line
+                j, k = axis == 2 ? (m, outer) : (outer, m)
+                is_solid = mask === nothing ? (r_sq[i, j, k] > UInt16(0)) : mask[i, j, k]
+                if is_solid
+                    val = Int64(r_sq[i, j, k])
+                    f[m] = val == max_u16 ? inf_sq : val
+                    any_solid = true
+                else
+                    f[m] = Int64(0)
+                end
             end
-            k += 1
-            v[k] = Int32(q)
-            z[k] = s
-            z[k + 1] = Inf64
-        end
+            any_solid || continue
 
-        k = 1
-        for q in 1:n
-            while z[k + 1] < Float64(q)
-                k += 1
+            edt_1d_parabolic_strided!(f, d, v, z, n_line, stride, inf_sq)
+            for m in 1:n_line
+                j, k = axis == 2 ? (m, outer) : (outer, m)
+                if mask === nothing || mask[i, j, k]
+                    r_sq[i, j, k] = UInt16(clamp(d[m], min_val, max_u16))
+                end
             end
-            vk = Int(v[k])
-            diff = q - vk
-            d[q] = Int64(diff * diff) + f[vk]
         end
     end
-    return nothing
+end
+
+function _ridge_propagate_thickness!(
+    r_sq::Array{UInt16, 3},
+    mask,
+    stride::Int,
+    min_val::Int64
+)
+    nx, ny, nz = size(r_sq)
+    max_u16 = Int64(typemax(UInt16))
+    stride2 = stride * stride
+    inv_stride = 1.0 / Float64(stride)
+    thick_r_sq = copy(r_sq)
+
+    @inbounds for k in 2:(nz - 1), j in 2:(ny - 1), i in 2:(nx - 1)
+        rsq = Int64(r_sq[i, j, k])
+        rsq <= 1 && continue
+
+        is_ridge = (rsq >= Int64(r_sq[i-1, j, k]) && rsq >= Int64(r_sq[i+1, j, k])) ||
+                   (rsq >= Int64(r_sq[i, j-1, k]) && rsq >= Int64(r_sq[i, j+1, k])) ||
+                   (rsq >= Int64(r_sq[i, j, k-1]) && rsq >= Int64(r_sq[i, j, k+1]))
+        is_ridge || continue
+
+        rad = ceil(Int, sqrt(Float64(rsq)) * inv_stride)
+        u_val = UInt16(clamp(rsq, min_val, max_u16))
+
+        for dk in -rad:rad
+            kk = k + dk
+            (1 <= kk <= nz) || continue
+            dk2 = stride2 * dk * dk
+            for dj in -rad:rad
+                jj = j + dj
+                (1 <= jj <= ny) || continue
+                djk2 = dk2 + stride2 * dj * dj
+                djk2 > rsq && continue
+                for di in -rad:rad
+                    ii = i + di
+                    (1 <= ii <= nx) || continue
+                    if (djk2 + stride2 * di * di) <= rsq && mask[ii, jj, kk]
+                        if u_val > thick_r_sq[ii, jj, kk]
+                            thick_r_sq[ii, jj, kk] = u_val
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return thick_r_sq
 end
 
 """
@@ -192,12 +237,10 @@ skipping empty 1D rows/columns/pillars in all three EDT passes and discarding
 the temporary boundary distance buffer upon completion.
 """
 function compute_squared_thickness_u16(voxel_grid)
-    # voxel_grid = voxeldata.grid
     nx, ny, nz = size(voxel_grid)
     INF_SQ = Int64(nx)^2 + Int64(ny)^2 + Int64(nz)^2 + Int64(1)
     MAX_U16 = Int64(typemax(UInt16))
 
-    # Temporary boundary distance buffer (released when function returns)
     r_sq = zeros(UInt16, nx, ny, nz)
 
     # Pass 1: Transform along X (per Y-Z row, multi-threaded, skipping empty rows)
@@ -226,98 +269,12 @@ function compute_squared_thickness_u16(voxel_grid)
         end
     end
 
-    # Pass 2: Transform along Y (per X-Z column, multi-threaded, skipping empty columns)
-    Threads.@threads for k in 1:nz
-        f = Vector{Int64}(undef, ny)
-        d = Vector{Int64}(undef, ny)
-        v = Vector{Int32}(undef, ny)
-        z = Vector{Float64}(undef, ny + 1)
-
-        @inbounds for i in 1:nx
-            any_solid = false
-            for j in 1:ny
-                val = Int64(r_sq[i, j, k])
-                if val > 0
-                    f[j] = val == MAX_U16 ? INF_SQ : val
-                    any_solid = true
-                else
-                    f[j] = Int64(0)
-                end
-            end
-            any_solid || continue
-
-            edt_1d_parabolic!(f, d, v, z, ny, INF_SQ)
-            for j in 1:ny
-                r_sq[i, j, k] = UInt16(clamp(d[j], Int64(0), MAX_U16))
-            end
-        end
-    end
-
-    # Pass 3: Transform along Z (per X-Y pillar, multi-threaded, skipping empty pillars)
-    Threads.@threads for j in 1:ny
-        f = Vector{Int64}(undef, nz)
-        d = Vector{Int64}(undef, nz)
-        v = Vector{Int32}(undef, nz)
-        z = Vector{Float64}(undef, nz + 1)
-
-        @inbounds for i in 1:nx
-            any_solid = false
-            for k in 1:nz
-                val = Int64(r_sq[i, j, k])
-                if val > 0
-                    f[k] = val == MAX_U16 ? INF_SQ : val
-                    any_solid = true
-                else
-                    f[k] = Int64(0)
-                end
-            end
-            any_solid || continue
-
-            edt_1d_parabolic!(f, d, v, z, nz, INF_SQ)
-            for k in 1:nz
-                r_sq[i, j, k] = UInt16(clamp(d[k], Int64(0), MAX_U16))
-            end
-        end
-    end
+    # Passes 2 & 3: Transform along Y and Z
+    _edt_axis_sweep!(r_sq, nothing, 2, 1, Int64(0), INF_SQ)
+    _edt_axis_sweep!(r_sq, nothing, 3, 1, Int64(0), INF_SQ)
 
     # Inscribed-Sphere Local Thickness (Hildebrand–Rüegsegger) in pure integer squared units
-    thick_r_sq = copy(r_sq)
-
-    @inbounds for k in 2:(nz - 1), j in 2:(ny - 1), i in 2:(nx - 1)
-        rsq = Int64(r_sq[i, j, k])
-        rsq <= 1 && continue
-
-        is_ridge = (rsq >= Int64(r_sq[i-1, j, k]) && rsq >= Int64(r_sq[i+1, j, k])) ||
-                   (rsq >= Int64(r_sq[i, j-1, k]) && rsq >= Int64(r_sq[i, j+1, k])) ||
-                   (rsq >= Int64(r_sq[i, j, k-1]) && rsq >= Int64(r_sq[i, j, k+1]))
-        is_ridge || continue
-
-        rad_vox = ceil(Int, sqrt(Float64(rsq)))
-        u_val = UInt16(clamp(rsq, Int64(0), MAX_U16))
-
-        for dk in -rad_vox:rad_vox
-            kk = k + dk
-            (1 <= kk <= nz) || continue
-            dk2 = dk * dk
-            for dj in -rad_vox:rad_vox
-                jj = j + dj
-                (1 <= jj <= ny) || continue
-                djk2 = dk2 + dj * dj
-                djk2 > rsq && continue
-                for di in -rad_vox:rad_vox
-                    ii = i + di
-                    (1 <= ii <= nx) || continue
-                    if (djk2 + di * di) <= rsq && voxel_grid[ii, jj, kk]
-                        if u_val > thick_r_sq[ii, jj, kk]
-                            thick_r_sq[ii, jj, kk] = u_val
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    return thick_r_sq
+    return _ridge_propagate_thickness!(r_sq, voxel_grid, 1, Int64(0))
 end
 
 
@@ -337,6 +294,20 @@ function edt_1d_parabolic_strided!(
     stride::Int,
     inf_val::Int64
 )
+    has_boundary = false
+    @inbounds for q in 1:n
+        if f[q] < inf_val
+            has_boundary = true
+            break
+        end
+    end
+    if !has_boundary
+        @inbounds for q in 1:n
+            d[q] = inf_val
+        end
+        return nothing
+    end
+
     s2 = Int64(stride) * Int64(stride)
     inv_2s2 = 1.0 / (2.0 * Float64(s2))
 
@@ -445,105 +416,60 @@ function compute_halfres_thickness(grid::BitArray{3})
         end
     end
 
-    # Pass 2: Y-axis on coarse grid with stride = 2 (in fine squared-voxel units)
-    Threads.@threads for ck in 1:cnz
-        f = Vector{Int64}(undef, cny)
-        d = Vector{Int64}(undef, cny)
-        v = Vector{Int32}(undef, cny)
-        z = Vector{Float64}(undef, cny + 1)
-
-        @inbounds for ci in 1:cnx
-            any_solid = false
-            for cj in 1:cny
-                if coarse_mask[ci, cj, ck]
-                    val = Int64(r_sq[ci, cj, ck])
-                    f[cj] = val == MAX_U16 ? INF_SQ : val
-                    any_solid = true
-                else
-                    f[cj] = Int64(0)
-                end
-            end
-            any_solid || continue
-
-            edt_1d_parabolic_strided!(f, d, v, z, cny, 2, INF_SQ)
-            for cj in 1:cny
-                if coarse_mask[ci, cj, ck]
-                    r_sq[ci, cj, ck] = UInt16(clamp(max(d[cj], Int64(1)), Int64(1), MAX_U16))
-                end
-            end
-        end
-    end
-
-    # Pass 3: Z-axis on coarse grid with stride = 2 (in fine squared-voxel units)
-    Threads.@threads for cj in 1:cny
-        f = Vector{Int64}(undef, cnz)
-        d = Vector{Int64}(undef, cnz)
-        v = Vector{Int32}(undef, cnz)
-        z = Vector{Float64}(undef, cnz + 1)
-
-        @inbounds for ci in 1:cnx
-            any_solid = false
-            for ck in 1:cnz
-                if coarse_mask[ci, cj, ck]
-                    val = Int64(r_sq[ci, cj, ck])
-                    f[ck] = val == MAX_U16 ? INF_SQ : val
-                    any_solid = true
-                else
-                    f[ck] = Int64(0)
-                end
-            end
-            any_solid || continue
-
-            edt_1d_parabolic_strided!(f, d, v, z, cnz, 2, INF_SQ)
-            for ck in 1:cnz
-                if coarse_mask[ci, cj, ck]
-                    r_sq[ci, cj, ck] = UInt16(clamp(max(d[ck], Int64(1)), Int64(1), MAX_U16))
-                end
-            end
-        end
-    end
+    # Passes 2 & 3: Y- and Z-axes on coarse grid with stride = 2 (in fine squared-voxel units)
+    _edt_axis_sweep!(r_sq, coarse_mask, 2, 2, Int64(1), INF_SQ)
+    _edt_axis_sweep!(r_sq, coarse_mask, 3, 2, Int64(1), INF_SQ)
 
     # 4. Hildebrand–Rüegsegger ridge propagation (each coarse step = 2 fine voxels)
-    thick_coarse = copy(r_sq)
-
-    @inbounds for ck in 2:(cnz - 1), cj in 2:(cny - 1), ci in 2:(cnx - 1)
-        rsq = Int64(r_sq[ci, cj, ck])
-        rsq <= 1 && continue
-
-        is_ridge = (rsq >= Int64(r_sq[ci-1, cj, ck]) && rsq >= Int64(r_sq[ci+1, cj, ck])) ||
-                   (rsq >= Int64(r_sq[ci, cj-1, ck]) && rsq >= Int64(r_sq[ci, cj+1, ck])) ||
-                   (rsq >= Int64(r_sq[ci, cj, ck-1]) && rsq >= Int64(r_sq[ci, cj, ck+1]))
-        is_ridge || continue
-
-        rad_coarse = ceil(Int, sqrt(Float64(rsq)) * 0.5)
-        u_val = UInt16(clamp(rsq, Int64(1), MAX_U16))
-
-        for dk in -rad_coarse:rad_coarse
-            kk = ck + dk
-            (1 <= kk <= cnz) || continue
-            dk2 = 4 * dk * dk
-            for dj in -rad_coarse:rad_coarse
-                jj = cj + dj
-                (1 <= jj <= cny) || continue
-                djk2 = dk2 + 4 * dj * dj
-                djk2 > rsq && continue
-                for di in -rad_coarse:rad_coarse
-                    ii = ci + di
-                    (1 <= ii <= cnx) || continue
-                    if (djk2 + 4 * di * di) <= rsq && coarse_mask[ii, jj, kk]
-                        if u_val > thick_coarse[ii, jj, kk]
-                            thick_coarse[ii, jj, kk] = u_val
-                        end
-                    end
-                end
-            end
-        end
-    end
-
+    thick_coarse = _ridge_propagate_thickness!(r_sq, coarse_mask, 2, Int64(1))
     return HalfResThickness(thick_coarse, full_dims)
 end
 
 
+
+@inline function _voxel_dist_sq(
+    i::Int, j::Int, k::Int,
+    px::T, py::T, pz::T,
+    ox::T, oy::T, oz::T,
+    dx::T, dy::T, dz::T
+) where {T}
+    vx = ox + (T(i) - T(0.5)) * dx
+    vy = oy + (T(j) - T(0.5)) * dy
+    vz = oz + (T(k) - T(0.5)) * dz
+    return (vx - px)^2 + (vy - py)^2 + (vz - pz)^2
+end
+
+function _nearest_solid_in_bounds(
+    grid::BitArray{3},
+    px::T, py::T, pz::T,
+    ox::T, oy::T, oz::T,
+    dx::T, dy::T, dz::T,
+    i_rng::UnitRange{Int}, j_rng::UnitRange{Int}, k_rng::UnitRange{Int},
+    best_d2::T, best_idx::CartesianIndex{3};
+    shell_center::Union{Nothing, Tuple{Int, Int, Int, Int}} = nothing
+) where {T}
+    @inbounds for k in k_rng, j in j_rng, i in i_rng
+        if shell_center !== nothing
+            i0, j0, k0, r = shell_center
+            (abs(i - i0) == r || abs(j - j0) == r || abs(k - k0) == r) || continue
+        end
+        grid[i, j, k] || continue
+        d2 = _voxel_dist_sq(i, j, k, px, py, pz, ox, oy, oz, dx, dy, dz)
+        if d2 < best_d2
+            best_d2 = d2
+            best_idx = CartesianIndex(i, j, k)
+        end
+    end
+    return best_d2, best_idx
+end
+
+@inline function _dda_axis_init(p_c::T, o_c::T, d_c::T, rd_c::T, idx::Int) where {T}
+    step = rd_c > zero(T) ? 1 : (rd_c < zero(T) ? -1 : 0)
+    t_delta = step != 0 ? abs(d_c / rd_c) : T(Inf)
+    t_max = step > 0 ? ((o_c + T(idx) * d_c) - p_c) / rd_c :
+            step < 0 ? ((o_c + T(idx - 1) * d_c) - p_c) / rd_c : T(Inf)
+    return step, t_delta, t_max
+end
 
 # Locate nearest interior solid voxel to each gate coordinate via O(1) direct index
 # lookup followed by an expanding spherical/cubic shell search
@@ -569,64 +495,39 @@ function find_nearest_interior_voxel(pos, voxeldata::VoxelData{T}) where T
     best_idx = CartesianIndex(i0, j0, k0)
     best_dist_sq = T(Inf)
 
-    @inbounds for r in 1:max_shell
-        i_min, i_max = max(1, i0 - r), min(nx, i0 + r)
-        j_min, j_max = max(1, j0 - r), min(ny, j0 + r)
-        k_min, k_max = max(1, k0 - r), min(nz, k0 + r)
-
-        for k in k_min:k_max, j in j_min:j_max, i in i_min:i_max
-            # Only inspect the outer shell surface (skip interior already checked in r-1)
-            (abs(i - i0) == r || abs(j - j0) == r || abs(k - k0) == r) || continue
-            voxel_grid[i, j, k] || continue
-
-            vx = ox + (T(i) - T(0.5)) * dx
-            vy = oy + (T(j) - T(0.5)) * dy
-            vz = oz + (T(k) - T(0.5)) * dz
-            d2 = (vx - px)^2 + (vy - py)^2 + (vz - pz)^2
-
-            if d2 < best_dist_sq
-                best_dist_sq = d2
-                best_idx = CartesianIndex(i, j, k)
-            end
-        end
+    for r in 1:max_shell
+        best_dist_sq, best_idx = _nearest_solid_in_bounds(
+            voxel_grid, px, py, pz, ox, oy, oz, dx, dy, dz,
+            max(1, i0 - r):min(nx, i0 + r),
+            max(1, j0 - r):min(ny, j0 + r),
+            max(1, k0 - r):min(nz, k0 + r),
+            best_dist_sq, best_idx;
+            shell_center = (i0, j0, k0, r)
+        )
 
         # Once we find at least one hit in shell r, check one more shell (r + 1) to guarantee
         # true Euclidean closest match across corners/anisotropic spacings, then return
         if isfinite(best_dist_sq)
             r_next = r + 1
             if r_next <= max_shell
-                for k in max(1, k0 - r_next):min(nz, k0 + r_next),
-                    j in max(1, j0 - r_next):min(ny, j0 + r_next),
-                    i in max(1, i0 - r_next):min(nx, i0 + r_next)
-                    (abs(i - i0) == r_next || abs(j - j0) == r_next || abs(k - k0) == r_next) || continue
-                    voxel_grid[i, j, k] || continue
-
-                    vx = ox + (T(i) - T(0.5)) * dx
-                    vy = oy + (T(j) - T(0.5)) * dy
-                    vz = oz + (T(k) - T(0.5)) * dz
-                    d2 = (vx - px)^2 + (vy - py)^2 + (vz - pz)^2
-                    if d2 < best_dist_sq
-                        best_dist_sq = d2
-                        best_idx = CartesianIndex(i, j, k)
-                    end
-                end
+                best_dist_sq, best_idx = _nearest_solid_in_bounds(
+                    voxel_grid, px, py, pz, ox, oy, oz, dx, dy, dz,
+                    max(1, i0 - r_next):min(nx, i0 + r_next),
+                    max(1, j0 - r_next):min(ny, j0 + r_next),
+                    max(1, k0 - r_next):min(nz, k0 + r_next),
+                    best_dist_sq, best_idx;
+                    shell_center = (i0, j0, k0, r_next)
+                )
             end
             return best_idx
         end
     end
 
     # Fallback full-grid scan only if gate was placed > 32 voxels away from any solid
-    @inbounds for k in 1:nz, j in 1:ny, i in 1:nx
-        voxel_grid[i, j, k] || continue
-        vx = ox + (T(i) - T(0.5)) * dx
-        vy = oy + (T(j) - T(0.5)) * dy
-        vz = oz + (T(k) - T(0.5)) * dz
-        d2 = (vx - px)^2 + (vy - py)^2 + (vz - pz)^2
-        if d2 < best_dist_sq
-            best_dist_sq = d2
-            best_idx = CartesianIndex(i, j, k)
-        end
-    end
+    _, best_idx = _nearest_solid_in_bounds(
+        voxel_grid, px, py, pz, ox, oy, oz, dx, dy, dz,
+        1:nx, 1:ny, 1:nz, best_dist_sq, best_idx
+    )
     return best_idx
 end
 
@@ -699,39 +600,10 @@ function find_closest_interior_voxel(
         return (; voxel_idx = CartesianIndex(i, j, k), hit_point = p_hit, hit_found = true)
     end
 
-    # Step directions (+1 or -1) and parametric t increments per voxel cell
-    step_x = rd[1] > zero(T) ? 1 : (rd[1] < zero(T) ? -1 : 0)
-    step_y = rd[2] > zero(T) ? 1 : (rd[2] < zero(T) ? -1 : 0)
-    step_z = rd[3] > zero(T) ? 1 : (rd[3] < zero(T) ? -1 : 0)
-
-    t_delta_x = step_x != 0 ? abs(dx / rd[1]) : T(Inf)
-    t_delta_y = step_y != 0 ? abs(dy / rd[2]) : T(Inf)
-    t_delta_z = step_z != 0 ? abs(dz / rd[3]) : T(Inf)
-
-    # Distance from `p_hit` to the first voxel boundary along each axis
-    t_max_x = if step_x > 0
-        ((ox + T(i) * dx) - p_hit[1]) / rd[1]
-    elseif step_x < 0
-        ((ox + T(i - 1) * dx) - p_hit[1]) / rd[1]
-    else
-        T(Inf)
-    end
-
-    t_max_y = if step_y > 0
-        ((oy + T(j) * dy) - p_hit[2]) / rd[2]
-    elseif step_y < 0
-        ((oy + T(j - 1) * dy) - p_hit[2]) / rd[2]
-    else
-        T(Inf)
-    end
-
-    t_max_z = if step_z > 0
-        ((oz + T(k) * dz) - p_hit[3]) / rd[3]
-    elseif step_z < 0
-        ((oz + T(k - 1) * dz) - p_hit[3]) / rd[3]
-    else
-        T(Inf)
-    end
+    # Step directions (+1 or -1), parametric t increments, and first boundary distances
+    step_x, t_delta_x, t_max_x = _dda_axis_init(p_hit[1], ox, dx, rd[1], i)
+    step_y, t_delta_y, t_max_y = _dda_axis_init(p_hit[2], oy, dy, rd[2], j)
+    step_z, t_delta_z, t_max_z = _dda_axis_init(p_hit[3], oz, dz, rd[3], k)
 
     # 3. Walk voxel-by-voxel along `rd` until entering the first `true` voxel
     t_curr = zero(T)
@@ -770,22 +642,13 @@ function find_closest_interior_voxel(
     i0 = clamp(floor(Int, gx) + 1, 1, nx)
     j0 = clamp(floor(Int, gy) + 1, 1, ny)
     k0 = clamp(floor(Int, gz) + 1, 1, nz)
-    best_idx = CartesianIndex(i0, j0, k0)
-    best_d2 = T(Inf)
-
-    @inbounds for kk in max(1, k0-1):min(nz, k0+1),
-                  jj in max(1, j0-1):min(ny, j0+1),
-                  ii in max(1, i0-1):min(nx, i0+1)
-        grid[ii, jj, kk] || continue
-        vx = ox + (T(ii) - T(0.5)) * dx
-        vy = oy + (T(jj) - T(0.5)) * dy
-        vz = oz + (T(kk) - T(0.5)) * dz
-        d2 = (vx - p_hit[1])^2 + (vy - p_hit[2])^2 + (vz - p_hit[3])^2
-        if d2 < best_d2
-            best_d2 = d2
-            best_idx = CartesianIndex(ii, jj, kk)
-        end
-    end
+    best_d2, best_idx = _nearest_solid_in_bounds(
+        grid, p_hit[1], p_hit[2], p_hit[3], ox, oy, oz, dx, dy, dz,
+        max(1, i0 - 1):min(nx, i0 + 1),
+        max(1, j0 - 1):min(ny, j0 + 1),
+        max(1, k0 - 1):min(nz, k0 + 1),
+        T(Inf), CartesianIndex(i0, j0, k0)
+    )
 
     return isfinite(best_d2) ?
         (; voxel_idx = best_idx, hit_point = p_hit, hit_found = true) :
@@ -865,10 +728,7 @@ function gates_to_voxels(
 
             @inbounds for k in k_lo:k_hi, j in j_lo:j_hi, i in i_lo:i_hi
                 grid[i, j, k] || continue
-                vx = ox + (Float32(i) - 0.5f0) * dx
-                vy = oy + (Float32(j) - 0.5f0) * dy
-                vz = oz + (Float32(k) - 0.5f0) * dz
-                d2 = (vx - gx)^2 + (vy - gy)^2 + (vz - gz)^2
+                d2 = _voxel_dist_sq(i, j, k, gx, gy, gz, ox, oy, oz, dx, dy, dz)
 
                 if d2 <= r2
                     c = CartesianIndex(i, j, k)
@@ -891,19 +751,13 @@ function gates_to_voxels(
             best_c = CartesianIndex(0, 0, 0)
 
             for rad in 0:fallback_search_radius_vox
-                @inbounds for k in max(1, kc - rad):min(nz, kc + rad),
-                              j in max(1, jc - rad):min(ny, jc + rad),
-                              i in max(1, ic - rad):min(nx, ic + rad)
-                    grid[i, j, k] || continue
-                    vx = ox + (Float32(i) - 0.5f0) * dx
-                    vy = oy + (Float32(j) - 0.5f0) * dy
-                    vz = oz + (Float32(k) - 0.5f0) * dz
-                    d2 = (vx - gx)^2 + (vy - gy)^2 + (vz - gz)^2
-                    if d2 < best_d2
-                        best_d2 = d2
-                        best_c = CartesianIndex(i, j, k)
-                    end
-                end
+                best_d2, best_c = _nearest_solid_in_bounds(
+                    grid, gx, gy, gz, ox, oy, oz, dx, dy, dz,
+                    max(1, ic - rad):min(nx, ic + rad),
+                    max(1, jc - rad):min(ny, jc + rad),
+                    max(1, kc - rad):min(nz, kc + rad),
+                    best_d2, best_c
+                )
                 isfinite(best_d2) && break
             end
 

@@ -3,17 +3,22 @@
 
 
 
+@inline function _write_fot6_col!(out::Matrix{Float32}, row_offset::Int, col::Int, a::FOT5)
+    @inbounds begin
+        out[row_offset + 1, col] = Float32(get_a11(a))
+        out[row_offset + 2, col] = Float32(get_a22(a))
+        out[row_offset + 3, col] = Float32(get_a33(a))
+        out[row_offset + 4, col] = Float32(get_a12(a))
+        out[row_offset + 5, col] = Float32(get_a23(a))
+        out[row_offset + 6, col] = Float32(get_a13(a))
+    end
+end
+
 function _pack_fot6_matrix(fots::AbstractVector{<:FOT5})::Matrix{Float32}
     n = length(fots)
     out = Matrix{Float32}(undef, 6, n)
     @inbounds for i in 1:n
-        a = fots[i]
-        out[1, i] = Float32(get_a11(a))
-        out[2, i] = Float32(get_a22(a))
-        out[3, i] = Float32(get_a33(a))
-        out[4, i] = Float32(get_a12(a))
-        out[5, i] = Float32(get_a23(a))
-        out[6, i] = Float32(get_a13(a))
+        _write_fot6_col!(out, 0, i, fots[i])
     end
     return out
 end
@@ -23,28 +28,34 @@ function _pack_layered_fot6_matrix(lfot::LayeredFOT)::Matrix{Float32}
     n_i = nitems(lfot)
     out = Matrix{Float32}(undef, 6 * n_l, n_i)
     @inbounds for i in 1:n_i, l in 1:n_l
-        a = lfot[l, i]
-        base = 6 * (l - 1)
-        out[base + 1, i] = Float32(get_a11(a))
-        out[base + 2, i] = Float32(get_a22(a))
-        out[base + 3, i] = Float32(get_a33(a))
-        out[base + 4, i] = Float32(get_a12(a))
-        out[base + 5, i] = Float32(get_a23(a))
-        out[base + 6, i] = Float32(get_a13(a))
+        _write_fot6_col!(out, 6 * (l - 1), i, lfot[l, i])
     end
     return out
 end
 
-function _pack_vec3_matrix(vecs::AbstractVector)::Matrix{Float32}
-    n = length(vecs)
-    out = Matrix{Float32}(undef, 3, n)
-    @inbounds for i in 1:n
-        v = vecs[i]
-        out[1, i] = Float32(v[1])
-        out[2, i] = Float32(v[2])
-        out[3, i] = Float32(v[3])
+_pack_vec3_matrix(vecs::AbstractVector)::Matrix{Float32} = _pack_mat3(Float32, vecs)
+
+function _write_vtu_fot!(
+    vtk,
+    loc,
+    lfot::LayeredFOT,
+    expected_n::Int,
+    label::AbstractString,
+    include_per_layer_arrays::Bool,
+    include_packed_layered::Bool,
+)
+    @assert nitems(lfot) == expected_n "$label item count ($(nitems(lfot))) != $expected_n"
+    vtk["FOT_ShellAvg", loc] = _pack_fot6_matrix(lfot.shell_avg)
+
+    if include_per_layer_arrays
+        for l in 1:nlayers(lfot)
+            vtk[@sprintf("FOT_Layer_%02d", l), loc] = _pack_fot6_matrix(@view lfot.layers[l, :])
+        end
     end
-    return out
+
+    if include_packed_layered
+        vtk["FOT_Layered", loc] = _pack_layered_fot6_matrix(lfot)
+    end
 end
 
 """
@@ -74,12 +85,7 @@ function export_surface_vtu(
     n_verts = length(verts)
     n_tris  = length(faces)
 
-    pts = Matrix{Float32}(undef, 3, n_verts)
-    @inbounds for (i, p) in enumerate(verts)
-        pts[1, i] = Float32(p[1])
-        pts[2, i] = Float32(p[2])
-        pts[3, i] = Float32(p[3])
-    end
+    pts = _pack_vec3_matrix(verts)
 
     cells = [
         MeshCell(
@@ -99,14 +105,11 @@ function export_surface_vtu(
         # ---------------------------------------------------------------------
         # 1. Global Metadata (VTKFieldData)
         # ---------------------------------------------------------------------
-        if _has_field(src, :tri_fot)
-            tfot = _read_field(src.tri_fot)
-            vtk["Zeta", VTKFieldData()] = Float32.(tfot.zeta)
-            vtk["NumHalfThicknessLayers", VTKFieldData()] = Int32[nlayers(tfot)]
-        elseif _has_field(src, :vertex_fot)
-            vfot = _read_field(src.vertex_fot)
-            vtk["Zeta", VTKFieldData()] = Float32.(vfot.zeta)
-            vtk["NumHalfThicknessLayers", VTKFieldData()] = Int32[nlayers(vfot)]
+        fot_meta = _has_field(src, :tri_fot) ? _read_field(src.tri_fot) :
+                   _has_field(src, :vertex_fot) ? _read_field(src.vertex_fot) : nothing
+        if fot_meta !== nothing
+            vtk["Zeta", VTKFieldData()] = Float32.(fot_meta.zeta)
+            vtk["NumHalfThicknessLayers", VTKFieldData()] = Int32[nlayers(fot_meta)]
         end
 
         _has_field(src, :polymer) && (vtk["Polymer", VTKFieldData()] = [String(_read_field(src.polymer))])
@@ -119,21 +122,10 @@ function export_surface_vtu(
         # 2. Per-Face Data (VTKCellData)
         # ---------------------------------------------------------------------
         if _has_field(src, :tri_fot)
-            tfot = _read_field(src.tri_fot)
-            @assert nitems(tfot) == n_tris "tri_fot item count ($(nitems(tfot))) != n_tris ($n_tris)"
-
-            vtk["FOT_ShellAvg", VTKCellData()] = _pack_fot6_matrix(tfot.shell_avg)
-
-            if include_per_layer_arrays
-                for l in 1:nlayers(tfot)
-                    layer_vec = @view tfot.layers[l, :]
-                    vtk[@sprintf("FOT_Layer_%02d", l), VTKCellData()] = _pack_fot6_matrix(layer_vec)
-                end
-            end
-
-            if include_packed_layered
-                vtk["FOT_Layered", VTKCellData()] = _pack_layered_fot6_matrix(tfot)
-            end
+            _write_vtu_fot!(
+                vtk, VTKCellData(), _read_field(src.tri_fot), n_tris, "tri_fot",
+                include_per_layer_arrays, include_packed_layered,
+            )
         end
 
         if _has_field(src, :stats)
@@ -167,21 +159,10 @@ function export_surface_vtu(
         # 3. Per-Vertex Data (VTKPointData)
         # ---------------------------------------------------------------------
         if _has_field(src, :vertex_fot)
-            vfot = _read_field(src.vertex_fot)
-            @assert nitems(vfot) == n_verts "vertex_fot item count ($(nitems(vfot))) != n_verts ($n_verts)"
-
-            vtk["FOT_ShellAvg", VTKPointData()] = _pack_fot6_matrix(vfot.shell_avg)
-
-            if include_per_layer_arrays
-                for l in 1:nlayers(vfot)
-                    layer_vec = @view vfot.layers[l, :]
-                    vtk[@sprintf("FOT_Layer_%02d", l), VTKPointData()] = _pack_fot6_matrix(layer_vec)
-                end
-            end
-
-            if include_packed_layered
-                vtk["FOT_Layered", VTKPointData()] = _pack_layered_fot6_matrix(vfot)
-            end
+            _write_vtu_fot!(
+                vtk, VTKPointData(), _read_field(src.vertex_fot), n_verts, "vertex_fot",
+                include_per_layer_arrays, include_packed_layered,
+            )
         end
 
         if _has_field(src, :fill_time)
@@ -367,6 +348,29 @@ function _full_thickness_layers(lfot::LayeredFOT, mirror_half_thickness::Bool)
     end
 end
 
+function _write_xml_dataset(
+    f::Function,
+    io::IO,
+    id::AbstractString,
+    name::AbstractString,
+    dtype::AbstractString,
+    components::Int,
+    n_items::Int;
+    units::AbstractString = "",
+    indep_time::Union{Nothing, Float32} = nothing,
+)
+    println(io, "  <Dataset id=\"$id\" name=\"$name\" type=\"$dtype\" components=\"$components\" units=\"$units\">")
+    if indep_time !== nothing
+        @printf(io, "    <IndependentVariable name=\"Time\" units=\"s\" value=\"%.6e\"/>\n", indep_time)
+    end
+    println(io, "    <Data>")
+    @inbounds for i in 1:n_items
+        f(i)
+    end
+    println(io, "    </Data>")
+    println(io, "  </Dataset>")
+end
+
 """
     export_surface_moldflow(
         filepath::AbstractString,
@@ -514,15 +518,10 @@ function export_surface_moldflow(
             ft = _read_field(src.fill_time)
             if length(ft) == n_verts
                 max_ft = maximum(x -> isfinite(x) ? Float32(x) : 0.0f0, ft; init = 0.0f0)
-                println(io, "  <Dataset id=\"1610\" name=\"Fill time\" type=\"Nodal\" components=\"1\" units=\"s\">")
-                @printf(io, "    <IndependentVariable name=\"Time\" units=\"s\" value=\"%.6e\"/>\n", max_ft)
-                println(io, "    <Data>")
-                @inbounds for i in 1:n_verts
+                _write_xml_dataset(io, "1610", "Fill time", "Nodal", 1, n_verts; units = "s", indep_time = max_ft) do i
                     val = isfinite(ft[i]) ? Float32(ft[i]) : 0.0f0
                     @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, val)
                 end
-                println(io, "    </Data>")
-                println(io, "  </Dataset>")
             end
         end
 
@@ -530,59 +529,35 @@ function export_surface_moldflow(
         if st !== nothing
             if hasproperty(st, :fill_time) && length(st.fill_time) == n_tris
                 max_ft = maximum(x -> isfinite(x) ? Float32(x) : 0.0f0, st.fill_time; init = 0.0f0)
-                println(io, "  <Dataset id=\"1611\" name=\"Fill time (elemental)\" type=\"Elemental\" components=\"1\" units=\"s\">")
-                @printf(io, "    <IndependentVariable name=\"Time\" units=\"s\" value=\"%.6e\"/>\n", max_ft)
-                println(io, "    <Data>")
-                @inbounds for i in 1:n_tris
+                _write_xml_dataset(io, "1611", "Fill time (elemental)", "Elemental", 1, n_tris; units = "s", indep_time = max_ft) do i
                     val = isfinite(st.fill_time[i]) ? Float32(st.fill_time[i]) : 0.0f0
                     @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, val)
                 end
-                println(io, "    </Data>")
-                println(io, "  </Dataset>")
             end
 
             if has_tri_thickness
-                println(io, "  <Dataset id=\"1600\" name=\"Part thickness\" type=\"Elemental\" components=\"1\" units=\"mm\">")
-                println(io, "    <Data>")
-                @inbounds for i in 1:n_tris
+                _write_xml_dataset(io, "1600", "Part thickness", "Elemental", 1, n_tris; units = "mm") do i
                     @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, Float32(st.thickness[i]))
                 end
-                println(io, "    </Data>")
-                println(io, "  </Dataset>")
             end
 
             if hasproperty(st, :flow_dir) && length(st.flow_dir) == n_tris
-                println(io, "  <Dataset id=\"1620\" name=\"Flow direction\" type=\"Elemental\" components=\"3\" units=\"\">")
-                println(io, "    <Data>")
-                @inbounds for i in 1:n_tris
+                _write_xml_dataset(io, "1620", "Flow direction", "Elemental", 3, n_tris) do i
                     v = st.flow_dir[i]
                     @printf(io, "      <Item id=\"%d\">%.6e %.6e %.6e</Item>\n", i, Float32(v[1]), Float32(v[2]), Float32(v[3]))
                 end
-                println(io, "    </Data>")
-                println(io, "  </Dataset>")
             end
 
             if hasproperty(st, :masks)
-                if hasproperty(st.masks, :weld_lines)
-                    weld_bool = _mask_to_bool_vector(st.masks.weld_lines, n_tris)
-                    println(io, "  <Dataset id=\"1650\" name=\"Weld lines\" type=\"Elemental\" components=\"1\" units=\"\">")
-                    println(io, "    <Data>")
-                    @inbounds for i in 1:n_tris
-                        println(io, "      <Item id=\"$i\">$(weld_bool[i] ? 1 : 0)</Item>")
+                for (mask_sym, ds_id, ds_name) in (
+                    (:weld_lines, "1650", "Weld lines"),
+                    (:air_traps,  "1660", "Air traps"),
+                )
+                    hasproperty(st.masks, mask_sym) || continue
+                    mask_bool = _mask_to_bool_vector(getproperty(st.masks, mask_sym), n_tris)
+                    _write_xml_dataset(io, ds_id, ds_name, "Elemental", 1, n_tris) do i
+                        println(io, "      <Item id=\"$i\">$(mask_bool[i] ? 1 : 0)</Item>")
                     end
-                    println(io, "    </Data>")
-                    println(io, "  </Dataset>")
-                end
-
-                if hasproperty(st.masks, :air_traps)
-                    trap_bool = _mask_to_bool_vector(st.masks.air_traps, n_tris)
-                    println(io, "  <Dataset id=\"1660\" name=\"Air traps\" type=\"Elemental\" components=\"1\" units=\"\">")
-                    println(io, "    <Data>")
-                    @inbounds for i in 1:n_tris
-                        println(io, "      <Item id=\"$i\">$(trap_bool[i] ? 1 : 0)</Item>")
-                    end
-                    println(io, "    </Data>")
-                    println(io, "  </Dataset>")
                 end
             end
         end

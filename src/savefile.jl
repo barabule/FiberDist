@@ -8,6 +8,18 @@
     return hasproperty(obj, name) && _read_field(getproperty(obj, name)) !== nothing
 end
 
+function _pack_mat3(::Type{T}, items::AbstractVector)::Matrix{T} where {T}
+    n = length(items)
+    out = Matrix{T}(undef, 3, n)
+    @inbounds for i in 1:n
+        v = items[i]
+        out[1, i] = convert(T, v[1])
+        out[2, i] = convert(T, v[2])
+        out[3, i] = convert(T, v[3])
+    end
+    return out
+end
+
 """
     project_to_dict(src) -> Dict{String, Any}
 
@@ -20,19 +32,8 @@ function project_to_dict(src)::Dict{String, Any}
     verts = GeometryBasics.coordinates(md.mesh)
     faces = GeometryBasics.faces(md.mesh)
 
-    vertices_mat = Matrix{Float32}(undef, 3, length(verts))
-    @inbounds for (i, p) in enumerate(verts)
-        vertices_mat[1, i] = p[1]
-        vertices_mat[2, i] = p[2]
-        vertices_mat[3, i] = p[3]
-    end
-
-    faces_mat = Matrix{Int32}(undef, 3, length(faces))
-    @inbounds for (i, f) in enumerate(faces)
-        faces_mat[1, i] = f[1]
-        faces_mat[2, i] = f[2]
-        faces_mat[3, i] = f[3]
-    end
+    vertices_mat = _pack_mat3(Float32, verts)
+    faces_mat    = _pack_mat3(Int32, faces)
 
     gts      = _read_field(src.gates)
     gate_pos = Matrix{Float32}(undef, 3, length(gts))

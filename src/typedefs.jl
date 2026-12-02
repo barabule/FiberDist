@@ -153,17 +153,9 @@ end
 
 
 
-function wallthickness(VD::VoxelData, idx::Int)
-    if VD.grid[idx]
-        return 2 * sqrt(VD.thickness[idx]) * VD.voxel_spacing[1]
-    else
-        return 0.0
-    end
-end
-
-function wallthickness(VD::VoxelData, i::Int, j::Int, k::Int)
-    if VD.grid[i, j, k]
-        return 2 * sqrt(VD.thickness[i, j, k]) * VD.voxel_spacing[1]
+function wallthickness(VD::VoxelData, I::Vararg{Int})
+    if VD.grid[I...]
+        return 2 * sqrt(VD.thickness[I...]) * VD.voxel_spacing[1]
     else
         return 0.0
     end
@@ -171,19 +163,10 @@ end
 
 #Eikonal Hele-Shaw speed F = h² needs NO sqrt() at all!
 # Since h = 2 * sqrt(r_sq) * dx,  h² = 4 * r_sq * dx²
-function flowvelocity(VD::VoxelData, idx::Int)
-    if VD.grid[idx]
+function flowvelocity(VD::VoxelData, I::Vararg{Int})
+    if VD.grid[I...]
         dx = VD.voxel_spacing[1]
-        return 4 * VD.thickness[idx] * dx * dx
-    else
-        return 0.0
-    end
-end
-
-function flowvelocity(VD::VoxelData, i::Int, j::Int, k::Int)
-    if VD.grid[i, j, k]
-        dx = VD.voxel_spacing[1]
-        return 4 * VD.thickness[i, j, k] * dx * dx
+        return 4 * VD.thickness[I...] * dx * dx
     else
         return 0.0
     end

@@ -1,3 +1,44 @@
+@inline function _godunov_solve(
+    tx::Float32, ty::Float32, tz::Float32,
+    inv_dx2::Float32, inv_dy2::Float32, inv_dz2::Float32,
+    inv_F2::Float32
+)
+    # Sort directional upwind minima: t1 <= t2 <= t3 with corresponding 1/h^2 weights
+    t1, w1 = tx, inv_dx2
+    t2, w2 = ty, inv_dy2
+    t3, w3 = tz, inv_dz2
+
+    if t1 > t2; t1, t2 = t2, t1; w1, w2 = w2, w1; end
+    if t2 > t3; t2, t3 = t3, t2; w2, w3 = w3, w2; end
+    if t1 > t2; t1, t2 = t2, t1; w1, w2 = w2, w1; end
+
+    isfinite(t1) || return Inf32
+
+    # 1D update
+    t_sol = t1 + sqrt(inv_F2 / w1)
+    t_sol <= t2 && return t_sol
+
+    # 2D quadratic update: w1*(t - t1)^2 + w2*(t - t2)^2 = inv_F2
+    a2 = w1 + w2
+    b2 = -2.0f0 * (w1 * t1 + w2 * t2)
+    c2 = w1 * t1 * t1 + w2 * t2 * t2 - inv_F2
+    disc2 = b2 * b2 - 4.0f0 * a2 * c2
+    if disc2 >= 0.0f0
+        t_sol2 = (-b2 + sqrt(disc2)) / (2.0f0 * a2)
+        t_sol2 <= t3 && return t_sol2
+    end
+
+    # 3D quadratic update: w1*(t - t1)^2 + w2*(t - t2)^2 + w3*(t - t3)^2 = inv_F2
+    a3 = a2 + w3
+    b3 = b2 - 2.0f0 * w3 * t3
+    c3 = c2 + w3 * t3 * t3
+    disc3 = b3 * b3 - 4.0f0 * a3 * c3
+    if disc3 >= 0.0f0
+        return (-b3 + sqrt(disc3)) / (2.0f0 * a3)
+    end
+    return t_sol
+end
+
 """
     godunov_upwind_3d(i, j, k, T_src, thick_r_sq, nx, ny, nz, inv_dx2, inv_dy2, inv_dz2, base_h2)
 
@@ -16,53 +57,11 @@ with speed `F = 4 * thick_r_sq * Δx^2`.
         rsq <= 0.0f0 && return Inf32
         inv_F2 = 1.0f0 / ((base_h2 * rsq)^2)
 
-        tx = min(
-            i > 1  ? T_src[i - 1, j, k] : Inf32,
-            i < nx ? T_src[i + 1, j, k] : Inf32
-        )
-        ty = min(
-            j > 1  ? T_src[i, j - 1, k] : Inf32,
-            j < ny ? T_src[i, j + 1, k] : Inf32
-        )
-        tz = min(
-            k > 1  ? T_src[i, j, k - 1] : Inf32,
-            k < nz ? T_src[i, j, k + 1] : Inf32
-        )
+        tx = min(i > 1 ? T_src[i - 1, j, k] : Inf32, i < nx ? T_src[i + 1, j, k] : Inf32)
+        ty = min(j > 1 ? T_src[i, j - 1, k] : Inf32, j < ny ? T_src[i, j + 1, k] : Inf32)
+        tz = min(k > 1 ? T_src[i, j, k - 1] : Inf32, k < nz ? T_src[i, j, k + 1] : Inf32)
 
-        # Sort directional upwind minima: t1 <= t2 <= t3 with corresponding 1/h^2 weights
-        t1, w1 = tx, inv_dx2
-        t2, w2 = ty, inv_dy2
-        t3, w3 = tz, inv_dz2
-
-        if t1 > t2; t1, t2 = t2, t1; w1, w2 = w2, w1; end
-        if t2 > t3; t2, t3 = t3, t2; w2, w3 = w3, w2; end
-        if t1 > t2; t1, t2 = t2, t1; w1, w2 = w2, w1; end
-
-        isfinite(t1) || return Inf32
-
-        # 1D update
-        t_sol = t1 + sqrt(inv_F2 / w1)
-        t_sol <= t2 && return t_sol
-
-        # 2D quadratic update: w1*(t - t1)^2 + w2*(t - t2)^2 = inv_F2
-        a2 = w1 + w2
-        b2 = -2.0f0 * (w1 * t1 + w2 * t2)
-        c2 = w1 * t1 * t1 + w2 * t2 * t2 - inv_F2
-        disc2 = b2 * b2 - 4.0f0 * a2 * c2
-        if disc2 >= 0.0f0
-            t_sol2 = (-b2 + sqrt(disc2)) / (2.0f0 * a2)
-            t_sol2 <= t3 && return t_sol2
-        end
-
-        # 3D quadratic update: w1*(t - t1)^2 + w2*(t - t2)^2 + w3*(t - t3)^2 = inv_F2
-        a3 = a2 + w3
-        b3 = b2 - 2.0f0 * w3 * t3
-        c3 = c2 + w3 * t3 * t3
-        disc3 = b3 * b3 - 4.0f0 * a3 * c3
-        if disc3 >= 0.0f0
-            return (-b3 + sqrt(disc3)) / (2.0f0 * a3)
-        end
-        return t_sol
+        return _godunov_solve(tx, ty, tz, inv_dx2, inv_dy2, inv_dz2, inv_F2)
     end
 end
 
@@ -84,53 +83,69 @@ Flat-indexed CPU 3D quadratic Godunov upwind stencil using precomputed `inv_F2_a
         inv_F2 = inv_F2_arr[idx]
         isfinite(inv_F2) || return Inf32
 
-        tx = min(
-            i > 1  ? T[idx - 1] : Inf32,
-            i < nx ? T[idx + 1] : Inf32
-        )
-        ty = min(
-            j > 1  ? T[idx - stride_y] : Inf32,
-            j < ny ? T[idx + stride_y] : Inf32
-        )
-        tz = min(
-            k > 1  ? T[idx - stride_z] : Inf32,
-            k < nz ? T[idx + stride_z] : Inf32
-        )
+        tx = min(i > 1 ? T[idx - 1] : Inf32,        i < nx ? T[idx + 1] : Inf32)
+        ty = min(j > 1 ? T[idx - stride_y] : Inf32, j < ny ? T[idx + stride_y] : Inf32)
+        tz = min(k > 1 ? T[idx - stride_z] : Inf32, k < nz ? T[idx + stride_z] : Inf32)
 
-        # Sort directional upwind minima: t1 <= t2 <= t3 with corresponding 1/h^2 weights
-        t1, w1 = tx, inv_dx2
-        t2, w2 = ty, inv_dy2
-        t3, w3 = tz, inv_dz2
+        return _godunov_solve(tx, ty, tz, inv_dx2, inv_dy2, inv_dz2, inv_F2)
+    end
+end
 
-        if t1 > t2; t1, t2 = t2, t1; w1, w2 = w2, w1; end
-        if t2 > t3; t2, t3 = t3, t2; w2, w3 = w3, w2; end
-        if t1 > t2; t1, t2 = t2, t1; w1, w2 = w2, w1; end
+function _fim_color_sweep!(
+    color_idx::Vector{Int32},
+    color_ijk::Vector{NTuple{3, Int16}},
+    color_active::Vector{UInt8},
+    other_active::Vector{UInt8},
+    voxel_block::Vector{Int32},
+    T_vec::Vector{Float32},
+    inv_F2_arr::Vector{Float32},
+    thread_max_diff::Vector{Float32},
+    n_color::Int,
+    n_blocks::Int,
+    block_size::Int,
+    nx::Int, ny::Int, nz::Int,
+    stride_y::Int, stride_z::Int,
+    inv_dx2::Float32, inv_dy2::Float32, inv_dz2::Float32,
+    tol::Float32
+)
+    Threads.@threads :static for b_id in 1:n_blocks
+        @inbounds if color_active[b_id] != 0x00
+            tid = Threads.threadid()
+            local_max = thread_max_diff[tid]
+            block_changed = false
 
-        isfinite(t1) || return Inf32
+            s_start = (b_id - 1) * block_size + 1
+            s_end = min(b_id * block_size, n_color)
 
-        # 1D update
-        t_sol = t1 + sqrt(inv_F2 / w1)
-        t_sol <= t2 && return t_sol
+            for r in s_start:s_end
+                idx = Int(color_idx[r])
+                i, j, k = Int(color_ijk[r][1]), Int(color_ijk[r][2]), Int(color_ijk[r][3])
+                t_old = T_vec[idx]
+                t_new = godunov_upwind_3d_linear(
+                    idx, i, j, k, T_vec, inv_F2_arr,
+                    nx, ny, nz, stride_y, stride_z,
+                    inv_dx2, inv_dy2, inv_dz2
+                )
+                if t_new < t_old
+                    T_vec[idx] = t_new
+                    diff = t_old - t_new
+                    if diff > tol
+                        block_changed = true
+                        diff > local_max && (local_max = diff)
+                    end
+                    # Wake any neighboring opposite-color block that could receive a shorter path
+                    i > 1  && voxel_block[idx - 1]        > 0 && T_vec[idx - 1]        > t_new && (other_active[voxel_block[idx - 1]]        = 0x01)
+                    i < nx && voxel_block[idx + 1]        > 0 && T_vec[idx + 1]        > t_new && (other_active[voxel_block[idx + 1]]        = 0x01)
+                    j > 1  && voxel_block[idx - stride_y] > 0 && T_vec[idx - stride_y] > t_new && (other_active[voxel_block[idx - stride_y]] = 0x01)
+                    j < ny && voxel_block[idx + stride_y] > 0 && T_vec[idx + stride_y] > t_new && (other_active[voxel_block[idx + stride_y]] = 0x01)
+                    k > 1  && voxel_block[idx - stride_z] > 0 && T_vec[idx - stride_z] > t_new && (other_active[voxel_block[idx - stride_z]] = 0x01)
+                    k < nz && voxel_block[idx + stride_z] > 0 && T_vec[idx + stride_z] > t_new && (other_active[voxel_block[idx + stride_z]] = 0x01)
+                end
+            end
 
-        # 2D quadratic update: w1*(t - t1)^2 + w2*(t - t2)^2 = inv_F2
-        a2 = w1 + w2
-        b2 = -2.0f0 * (w1 * t1 + w2 * t2)
-        c2 = w1 * t1 * t1 + w2 * t2 * t2 - inv_F2
-        disc2 = b2 * b2 - 4.0f0 * a2 * c2
-        if disc2 >= 0.0f0
-            t_sol2 = (-b2 + sqrt(disc2)) / (2.0f0 * a2)
-            t_sol2 <= t3 && return t_sol2
+            color_active[b_id] = block_changed ? 0x01 : 0x00
+            thread_max_diff[tid] = local_max
         end
-
-        # 3D quadratic update: w1*(t - t1)^2 + w2*(t - t2)^2 + w3*(t - t3)^2 = inv_F2
-        a3 = a2 + w3
-        b3 = b2 - 2.0f0 * w3 * t3
-        c3 = c2 + w3 * t3 * t3
-        disc3 = b3 * b3 - 4.0f0 * a3 * c3
-        if disc3 >= 0.0f0
-            return (-b3 + sqrt(disc3)) / (2.0f0 * a3)
-        end
-        return t_sol
     end
 end
 
@@ -255,86 +270,20 @@ function _solve_eikonal_fim_cpu(
         fill!(thread_max_diff, 0.0f0)
 
         # 1. Block-skipping Red sweep (wakes neighboring Black blocks upon improvement)
-        Threads.@threads :static for b_id in 1:n_red_blocks
-            @inbounds if red_active[b_id] != 0x00
-                tid = Threads.threadid()
-                local_max = thread_max_diff[tid]
-                block_changed = false
-
-                r_start = (b_id - 1) * block_size + 1
-                r_end = min(b_id * block_size, n_red)
-
-                for r in r_start:r_end
-                    idx = Int(red_idx[r])
-                    i, j, k = Int(red_ijk[r][1]), Int(red_ijk[r][2]), Int(red_ijk[r][3])
-                    t_old = T_vec[idx]
-                    t_new = godunov_upwind_3d_linear(
-                        idx, i, j, k, T_vec, inv_F2_arr,
-                        nx, ny, nz, stride_y, stride_z,
-                        inv_dx2, inv_dy2, inv_dz2
-                    )
-                    if t_new < t_old
-                        T_vec[idx] = t_new
-                        diff = t_old - t_new
-                        if diff > tol
-                            block_changed = true
-                            diff > local_max && (local_max = diff)
-                        end
-                        # Wake any neighboring Black block that could receive a shorter path
-                        i > 1  && voxel_block[idx - 1]        > 0 && T_vec[idx - 1]        > t_new && (black_active[voxel_block[idx - 1]]        = 0x01)
-                        i < nx && voxel_block[idx + 1]        > 0 && T_vec[idx + 1]        > t_new && (black_active[voxel_block[idx + 1]]        = 0x01)
-                        j > 1  && voxel_block[idx - stride_y] > 0 && T_vec[idx - stride_y] > t_new && (black_active[voxel_block[idx - stride_y]] = 0x01)
-                        j < ny && voxel_block[idx + stride_y] > 0 && T_vec[idx + stride_y] > t_new && (black_active[voxel_block[idx + stride_y]] = 0x01)
-                        k > 1  && voxel_block[idx - stride_z] > 0 && T_vec[idx - stride_z] > t_new && (black_active[voxel_block[idx - stride_z]] = 0x01)
-                        k < nz && voxel_block[idx + stride_z] > 0 && T_vec[idx + stride_z] > t_new && (black_active[voxel_block[idx + stride_z]] = 0x01)
-                    end
-                end
-
-                red_active[b_id] = block_changed ? 0x01 : 0x00
-                thread_max_diff[tid] = local_max
-            end
-        end
+        _fim_color_sweep!(
+            red_idx, red_ijk, red_active, black_active,
+            voxel_block, T_vec, inv_F2_arr, thread_max_diff,
+            n_red, n_red_blocks, block_size, nx, ny, nz, stride_y, stride_z,
+            inv_dx2, inv_dy2, inv_dz2, tol
+        )
 
         # 2. Block-skipping Black sweep (wakes neighboring Red blocks upon improvement)
-        Threads.@threads :static for b_id in 1:n_black_blocks
-            @inbounds if black_active[b_id] != 0x00
-                tid = Threads.threadid()
-                local_max = thread_max_diff[tid]
-                block_changed = false
-
-                b_start = (b_id - 1) * block_size + 1
-                b_end = min(b_id * block_size, n_black)
-
-                for b in b_start:b_end
-                    idx = Int(black_idx[b])
-                    i, j, k = Int(black_ijk[b][1]), Int(black_ijk[b][2]), Int(black_ijk[b][3])
-                    t_old = T_vec[idx]
-                    t_new = godunov_upwind_3d_linear(
-                        idx, i, j, k, T_vec, inv_F2_arr,
-                        nx, ny, nz, stride_y, stride_z,
-                        inv_dx2, inv_dy2, inv_dz2
-                    )
-                    if t_new < t_old
-                        T_vec[idx] = t_new
-                        diff = t_old - t_new
-                        if diff > tol
-                            block_changed = true
-                            diff > local_max && (local_max = diff)
-                        end
-                        # Wake any neighboring Red block that could receive a shorter path
-                        i > 1  && voxel_block[idx - 1]        > 0 && T_vec[idx - 1]        > t_new && (red_active[voxel_block[idx - 1]]        = 0x01)
-                        i < nx && voxel_block[idx + 1]        > 0 && T_vec[idx + 1]        > t_new && (red_active[voxel_block[idx + 1]]        = 0x01)
-                        j > 1  && voxel_block[idx - stride_y] > 0 && T_vec[idx - stride_y] > t_new && (red_active[voxel_block[idx - stride_y]] = 0x01)
-                        j < ny && voxel_block[idx + stride_y] > 0 && T_vec[idx + stride_y] > t_new && (red_active[voxel_block[idx + stride_y]] = 0x01)
-                        k > 1  && voxel_block[idx - stride_z] > 0 && T_vec[idx - stride_z] > t_new && (red_active[voxel_block[idx - stride_z]] = 0x01)
-                        k < nz && voxel_block[idx + stride_z] > 0 && T_vec[idx + stride_z] > t_new && (red_active[voxel_block[idx + stride_z]] = 0x01)
-                    end
-                end
-
-                black_active[b_id] = block_changed ? 0x01 : 0x00
-                thread_max_diff[tid] = local_max
-            end
-        end
+        _fim_color_sweep!(
+            black_idx, black_ijk, black_active, red_active,
+            voxel_block, T_vec, inv_F2_arr, thread_max_diff,
+            n_black, n_black_blocks, block_size, nx, ny, nz, stride_y, stride_z,
+            inv_dx2, inv_dy2, inv_dz2, tol
+        )
 
         maximum(thread_max_diff) <= tol && break
     end

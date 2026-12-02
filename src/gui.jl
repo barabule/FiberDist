@@ -91,47 +91,29 @@ const MESH_EXTS = Set([".stl", ".obj", ".ply", ".off", ".2dm", ".msh"])
 # 2. Pure Helpers & Geometry Utilities
 # =============================================================================
 
-function set_overdraw_recursive!(plot::AbstractPlot)
-    if haskey(plot.attributes, :overdraw)
+function _set_attr_recursive!(plot::AbstractPlot, attr::Symbol, val)
+    if haskey(plot.attributes, attr)
         try
-            plot.overdraw[] = true
+            plot.attributes[attr][] = val
         catch
         end
     end
     for child_plot in plot.plots
-        set_overdraw_recursive!(child_plot)
+        _set_attr_recursive!(child_plot, attr, val)
     end
 end
 
-function set_overdraw_recursive!(scene::Scene)
+function _set_attr_recursive!(scene::Scene, attr::Symbol, val)
     for p in scene.plots
-        set_overdraw_recursive!(p)
+        _set_attr_recursive!(p, attr, val)
     end
     for child in scene.children
-        set_overdraw_recursive!(child)
+        _set_attr_recursive!(child, attr, val)
     end
 end
 
-function set_visible_recursive!(plot::AbstractPlot, vis::Bool)
-    if haskey(plot.attributes, :visible)
-        try
-            plot.visible[] = vis
-        catch
-        end
-    end
-    for child_plot in plot.plots
-        set_visible_recursive!(child_plot, vis)
-    end
-end
-
-function set_visible_recursive!(scene::Scene, vis::Bool)
-    for p in scene.plots
-        set_visible_recursive!(p, vis)
-    end
-    for child in scene.children
-        set_visible_recursive!(child, vis)
-    end
-end
+set_overdraw_recursive!(node) = _set_attr_recursive!(node, :overdraw, true)
+set_visible_recursive!(node, vis::Bool) = _set_attr_recursive!(node, :visible, vis)
 
 
 function set_axis_visible!(ax::Axis, data_plots, vis::Bool)
@@ -152,29 +134,37 @@ function set_axis_visible!(ax::Axis, data_plots, vis::Bool)
 end
 
 
+function _camera_right_vec(scene::Scene)::Vec3f
+    cam_view = cameracontrols(scene)
+    return Vec3f(normalize(cross(cam_view.lookat[] - cam_view.eyeposition[], cam_view.upvector[])))
+end
+
+function _screen_sphere_radius_px(scene::Scene, pos::Point3f, r::Float32, right_vec::Vec3f)
+    p_scr = Point2f(Makie.project(scene, pos))
+    p_rad_scr = Point2f(Makie.project(scene, pos + r * right_vec))
+    return p_scr, max(norm(p_rad_scr - p_scr), 18.0f0)
+end
+
 function find_near_gate(state::AppState, mp)
     gts = state.gates[]
     isempty(gts) && return 0
 
+    scene = state.lscene.scene
     dx = Float32(state.voxeldata[].voxel_spacing[1])
-    vp_origin = Point2f(state.lscene.scene.viewport[].origin)
     mouse_px = Point2f(mp[1], mp[2])
-    mouse_local = mouse_px - vp_origin
+    mouse_local = mouse_px - Point2f(scene.viewport[].origin)
 
-    plt, _ = Makie.pick(state.lscene.scene, mouse_px)
+    plt, _ = Makie.pick(scene, mouse_px)
     hit_gate_mesh = (plt == state.gate_plot)
 
     best_idx = 0
     best_dist = Inf32
-    cam_view = cameracontrols(state.lscene.scene)
-    right_vec = Vec3f(normalize(cross(cam_view.lookat[] - cam_view.eyeposition[], cam_view.upvector[])))
+    right_vec = _camera_right_vec(scene)
 
     for (idx, g) in enumerate(gts)
         pos = Point3f(g.position)
         r   = max(Float32(g.radius), dx)
-        p_scr = Point2f(Makie.project(state.lscene.scene, pos))
-        p_rad_scr = Point2f(Makie.project(state.lscene.scene, pos + r * right_vec))
-        r_px = max(norm(p_rad_scr - p_scr), 18.0f0)
+        p_scr, r_px = _screen_sphere_radius_px(scene, pos, r, right_vec)
         d_px = norm(mouse_local - p_scr)
 
         thresh = hit_gate_mesh ? max(r_px * 2.5f0, 45.0f0) : r_px
@@ -283,23 +273,16 @@ end
 function is_near_fot_probe(state::AppState, mp)::Bool
     (state.voxel_confirmed[] && state.show_fot_probe[]) || return false
 
-    dx = Float32(state.voxeldata[].voxel_spacing[1])
-    r_ball = state.fot_probe_radius[]
-    pos = state.fot_probe_pos[]
-
-    vp_origin = Point2f(state.lscene.scene.viewport[].origin)
+    scene = state.lscene.scene
     mouse_px = Point2f(mp[1], mp[2])
-    mouse_local = mouse_px - vp_origin
+    mouse_local = mouse_px - Point2f(scene.viewport[].origin)
 
-    plt, _ = Makie.pick(state.lscene.scene, mouse_px)
+    plt, _ = Makie.pick(scene, mouse_px)
     plt == state.fot_probe_plot && return true
 
-    cam_view = cameracontrols(state.lscene.scene)
-    right_vec = Vec3f(normalize(cross(cam_view.lookat[] - cam_view.eyeposition[], cam_view.upvector[])))
-    p_scr = Point2f(Makie.project(state.lscene.scene, pos))
-    p_rad_scr = Point2f(Makie.project(state.lscene.scene, pos + r_ball * right_vec))
-    r_px = max(norm(p_rad_scr - p_scr), 18.0f0)
-
+    p_scr, r_px = _screen_sphere_radius_px(
+        scene, state.fot_probe_pos[], state.fot_probe_radius[], _camera_right_vec(scene)
+    )
     return norm(mouse_local - p_scr) <= r_px
 end
 
@@ -1408,15 +1391,12 @@ function build_geometry_panel!(state::AppState, left_panel_w::Int)
     end
 
     # Sync textboxes if `cad_elem_size` / `cad_min_curv` are updated by Load Project
-    on(state.cad_elem_size) do val
-        s = string(val)
-        tb_elem_size.displayed_string[] != s && (tb_elem_size.displayed_string[] = s)
-        tb_elem_size.stored_string[]    != s && (tb_elem_size.stored_string[]    = s)
-    end
-    on(state.cad_min_curv) do val
-        s = string(val)
-        tb_min_curv.displayed_string[] != s && (tb_min_curv.displayed_string[] = s)
-        tb_min_curv.stored_string[]    != s && (tb_min_curv.stored_string[]    = s)
+    for (obs, tb) in ((state.cad_elem_size, tb_elem_size), (state.cad_min_curv, tb_min_curv))
+        on(obs) do val
+            s = string(val)
+            tb.displayed_string[] != s && (tb.displayed_string[] = s)
+            tb.stored_string[]    != s && (tb.stored_string[]    = s)
+        end
     end
 
     on(btn_remesh_cad.clicks) do _
@@ -2194,46 +2174,29 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
         end
     end
 
+    export_specs = Dict(
+        :vtu      => (filter = "vtu",  ext = ".vtu", fn = export_surface_vtu,      label = "VTU file"),
+        :csv      => (filter = "csv",  ext = ".csv", fn = export_surface_csv,      label = "CSV"),
+        :moldflow => (filter = ".udm", ext = nothing, fn = export_surface_moldflow, label = "Moldflow"),
+    )
+
     on(btn_export.clicks) do _
         format = menu_export_format.selection[]
+        spec = get(export_specs, format, nothing)
+        spec === nothing && return
+
         set_status!(state, "Exporting $(uppercase(string(format)))...")
-        filepath = ""
-        if format==:vtu
-            filepath = save_file(; filterlist = "vtu")
-            isempty(filepath) && return
+        filepath = save_file(; filterlist = spec.filter)
+        isempty(filepath) && return
 
-            if lowercase(splitext(filepath)[2]) != ".vtu"
-                filepath *= ".vtu"
-            end
+        if spec.ext !== nothing && lowercase(splitext(filepath)[2]) != spec.ext
+            filepath *= spec.ext
+        end
 
-            try
-                export_surface_vtu(filepath, state)
-            catch err
-                @warn "Failed to export VTU file" filepath exception = (err, catch_backtrace())
-            end
-        elseif format == :csv
-            filepath = save_file(;filterlist = "csv")
-            isempty(filepath) && return 
-
-            if lowercase(splitext(filepath)[2]) != ".csv"
-                filepath *= ".csv"
-            end
-
-            try
-                export_surface_csv(filepath, state) 
-            catch err
-                @warn "Failed to export to CSV" filepath exception = (err, catch_backtrace())
-            end
-        elseif format == :moldflow
-            filepath = save_file(;filterlist = ".udm")
-            isempty(filepath) && return
-
-            try
-                export_surface_moldflow(filepath, state)
-            catch err
-                @warn "Failed to export to Moldflow" filepath exception = (err, catch_backtrace())
-
-            end
+        try
+            spec.fn(filepath, state)
+        catch err
+            @warn "Failed to export $(spec.label)" filepath exception = (err, catch_backtrace())
         end
         set_status!(state, "Exported to $(basename(filepath))"; flush = false)
     end

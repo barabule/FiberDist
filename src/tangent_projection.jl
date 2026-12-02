@@ -12,6 +12,17 @@ unit-trace identity `a11 + a22 + a33 = 1`, clamped at zero against `Float32` rou
 
 
 
+@inline function _axis_grad(
+    idx::Int, n::Int,
+    t_prev::T, t_cur::T, t_next::T,
+    ok_prev::Bool, ok_next::Bool,
+    h::T
+) where {T<:AbstractFloat}
+    return (ok_prev && ok_next) ? (t_next - t_prev) / (T(2) * h) :
+           ok_next              ? (t_next - t_cur)  / h :
+           ok_prev              ? (t_cur  - t_prev) / h : zero(T)
+end
+
 @inline function voxel_gradient_at(
     i::Int, j::Int, k::Int,
     fill_time::AbstractArray{T1, 3},
@@ -25,21 +36,15 @@ unit-trace identity `a11 + a22 + a33 = 1`, clamped at zero against `Float32` rou
 
         xm = i > 1  && grid[i-1, j, k] && isfinite(fill_time[i-1, j, k])
         xp = i < nx && grid[i+1, j, k] && isfinite(fill_time[i+1, j, k])
-        gx = (xm && xp) ? (T(fill_time[i+1, j, k]) - T(fill_time[i-1, j, k])) / (T(2) * dx) :
-             xp         ? (T(fill_time[i+1, j, k]) - tc) / dx :
-             xm         ? (tc - T(fill_time[i-1, j, k])) / dx : zero(T)
+        gx = _axis_grad(i, nx, xm ? T(fill_time[i-1, j, k]) : zero(T), tc, xp ? T(fill_time[i+1, j, k]) : zero(T), xm, xp, dx)
 
         ym = j > 1  && grid[i, j-1, k] && isfinite(fill_time[i, j-1, k])
         yp = j < ny && grid[i, j+1, k] && isfinite(fill_time[i, j+1, k])
-        gy = (ym && yp) ? (T(fill_time[i, j+1, k]) - T(fill_time[i, j-1, k])) / (T(2) * dy) :
-             yp         ? (T(fill_time[i, j+1, k]) - tc) / dy :
-             ym         ? (tc - T(fill_time[i, j-1, k])) / dy : zero(T)
+        gy = _axis_grad(j, ny, ym ? T(fill_time[i, j-1, k]) : zero(T), tc, yp ? T(fill_time[i, j+1, k]) : zero(T), ym, yp, dy)
 
         zm = k > 1  && grid[i, j, k-1] && isfinite(fill_time[i, j, k-1])
         zp = k < nz && grid[i, j, k+1] && isfinite(fill_time[i, j, k+1])
-        gz = (zm && zp) ? (T(fill_time[i, j, k+1]) - T(fill_time[i, j, k-1])) / (T(2) * dz) :
-             zp         ? (T(fill_time[i, j, k+1]) - tc) / dz :
-             zm         ? (tc - T(fill_time[i, j, k-1])) / dz : zero(T)
+        gz = _axis_grad(k, nz, zm ? T(fill_time[i, j, k-1]) : zero(T), tc, zp ? T(fill_time[i, j, k+1]) : zero(T), zm, zp, dz)
 
         g = SVector{3, T}(gx, gy, gz)
         gn = norm(g)
@@ -403,90 +408,16 @@ function compute_triangle_layered_fot(
     mat::FiberMaterialParams = FiberMaterialParams{eltype(tri_fields.divergence)}(),
     thicknesses::Union{Nothing, AbstractVector} = nothing
 )::LayeredFOT
-    flow_dirs = tri_fields.flow_dir
-    normals   = tri_fields.normals
-    divs      = tri_fields.divergence
-    welds     = tri_fields.masks.weld_lines
-
-    T = eltype(divs)
-    m = FiberMaterialParams{T}(
-        T(mat.s_flow), T(mat.s_trans), T(mat.c_flow_plug), T(mat.c_flow_div),
-        T(mat.c_norm), T(mat.core_exponent), T(mat.skin_drop), T(mat.div_scale),
-        T(mat.max_shear_tilt), T(mat.weld_flow)
-    )
-
-    n_tris = length(flow_dirs)
+    T = eltype(tri_fields.divergence)
+    n_tris = length(tri_fields.flow_dir)
     @assert n_layers >= 1 "n_layers must be >= 1"
 
-    zeta      = T[T(l - 0.5) / T(n_layers) for l in 1:n_layers]
-    layers    = Matrix{FOT5{T}}(undef, n_layers, n_tris)
-    shell_avg = Vector{FOT5{T}}(undef, n_tris)
-
-    s_norm    = max(zero(T), one(T) - m.s_flow - m.s_trans)
-    h_ref     = thicknesses === nothing ? one(T) : T(sum(thicknesses) / max(n_tris, 1))
-    inv_L     = inv(T(n_layers))
-    iso_fot   = FOT5{T}(T(1)/T(3), T(1)/T(3), zero(T), zero(T), zero(T))
-
-    Threads.@threads for idx in 1:n_tris
-        @inbounds begin
-            e1 = flow_dirs[idx]
-            e3 = normals[idx]
-
-            if norm(e1) < T(1e-6)
-                for l in 1:n_layers
-                    layers[l, idx] = iso_fot
-                end
-                shell_avg[idx] = iso_fot
-                continue
-            end
-
-            e2      = normalize(cross(e3, e1))
-            is_weld = welds[idx]
-            div_u   = divs[idx]
-
-            h_ratio = thicknesses === nothing ? one(T) : clamp(T(thicknesses[idx]) / max(h_ref, T(1e-4)), T(0.5), T(2.0))
-            p_eff   = m.core_exponent * sqrt(h_ratio)
-
-            α_div   = T(0.5) * (one(T) + tanh(div_u * m.div_scale))
-            c_flow  = (one(T) - α_div) * m.c_flow_plug + α_div * m.c_flow_div
-            c_norm  = m.c_norm
-            c_trans = max(zero(T), one(T) - c_flow - c_norm)
-
-            acc = zero(FOT5{T})
-            for l in 1:n_layers
-                ζ = zeta[l]
-
-                if is_weld
-                    λ_flow  = m.weld_flow
-                    λ_norm  = c_norm
-                    λ_trans = max(zero(T), one(T) - λ_flow - λ_norm)
-                    λ_13    = zero(T)
-                else
-                    w_shear    = ζ^p_eff
-                    w_fountain = max(zero(T), (ζ - T(0.85)) / T(0.15))^2
-                    drop       = m.skin_drop * w_fountain
-
-                    λ_flow  = (one(T) - w_shear) * c_flow  + w_shear * m.s_flow  - drop
-                    λ_trans = (one(T) - w_shear) * c_trans + w_shear * m.s_trans + T(0.75) * drop
-                    λ_norm  = (one(T) - w_shear) * c_norm  + w_shear * s_norm    + T(0.25) * drop
-                    λ_13    = m.max_shear_tilt * T(4) * ζ * (one(T) - ζ) * w_shear
-                end
-
-                a11 = λ_flow * e1[1]^2 + λ_trans * e2[1]^2 + λ_norm * e3[1]^2 + T(2) * λ_13 * e1[1] * e3[1]
-                a22 = λ_flow * e1[2]^2 + λ_trans * e2[2]^2 + λ_norm * e3[2]^2 + T(2) * λ_13 * e1[2] * e3[2]
-                a12 = λ_flow * e1[1]*e1[2] + λ_trans * e2[1]*e2[2] + λ_norm * e3[1]*e3[2] + λ_13 * (e1[1]*e3[2] + e3[1]*e1[2])
-                a13 = λ_flow * e1[1]*e1[3] + λ_trans * e2[1]*e2[3] + λ_norm * e3[1]*e3[3] + λ_13 * (e1[1]*e3[3] + e3[1]*e1[3])
-                a23 = λ_flow * e1[2]*e1[3] + λ_trans * e2[2]*e2[3] + λ_norm * e3[2]*e3[3] + λ_13 * (e1[2]*e3[3] + e3[2]*e3[3])
-
-                f_l = FOT5{T}(a11, a22, a12, a13, a23)
-                layers[l, idx] = f_l
-                acc += f_l
-            end
-            shell_avg[idx] = acc * inv_L
-        end
-    end
-
-    return LayeredFOT{T}(zeta, layers, shell_avg)
+    dest = LayeredFOT{T}(
+        Vector{T}(undef, n_layers),
+        Matrix{FOT5{T}}(undef, n_layers, n_tris),
+        Vector{FOT5{T}}(undef, n_tris),
+    )
+    return compute_triangle_layered_fot!(dest, tri_fields; mat = mat, thicknesses = thicknesses)
 end
 
 """
@@ -498,18 +429,17 @@ tip-angle sparse matrix `itp.W` (`n_verts × n_tris`).
 function project_fot_to_vertices(itp::AngleWeightInterpolator{T}, tri_fot::LayeredFOT{T})::LayeredFOT{T} where {T}
     n_verts  = size(itp.W, 1)
     n_layers = nlayers(tri_fot)
-    
-    sz_itp = size(itp.W) # n tris x n_verts
-    sz_tri_fot = size(tri_fot.layers) # nlayers x ntris
-    # n_layers x ntris * ntris x nverts = n_layers x nverts
+
+    sz_itp = size(itp.W)
+    sz_tri_fot = size(tri_fot.layers)
     @assert sz_itp[2] == sz_tri_fot[2] "Inconsistent size: itp: $(sz_itp), tri_fot: $(sz_tri_fot)"
 
-    vert_layers = Matrix{FOT5{T}}(undef, n_layers, n_verts)
-    # Right-multiplying `(n_layers × n_tris) * W'` keeps vertex columns contiguous
-    mul!(vert_layers, tri_fot.layers, transpose(itp.W))
-
-    vert_avg = itp.W * tri_fot.shell_avg
-    return LayeredFOT{T}(copy(tri_fot.zeta), vert_layers, vert_avg)
+    dest = LayeredFOT{T}(
+        Vector{T}(undef, n_layers),
+        Matrix{FOT5{T}}(undef, n_layers, n_verts),
+        Vector{FOT5{T}}(undef, n_verts),
+    )
+    return project_fot_to_vertices!(dest, itp, tri_fot)
 end
 
 
