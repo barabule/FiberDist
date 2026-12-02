@@ -31,10 +31,10 @@ The local wall thickness is precomputed in [`src/voxelize.jl`](../src/voxelize.j
 Because $h = 2 \sqrt{r_{\text{sq}}} \, \Delta x_{\text{mean}}$, the Hele-Shaw speed $F = h^2$ requires no square root:
 
 $$
-F(\mathbf{x}) = 4 \, r_{\text{sq}}(\mathbf{x}) \, \Delta x_{\text{mean}}^2 = \text{base\_h2} \cdot r_{\text{sq}}(\mathbf{x}), \qquad \Delta x_{\text{mean}} = \frac{\Delta x + \Delta y + \Delta z}{3}
+F(\mathbf{x}) = 4 \, r_{\text{sq}}(\mathbf{x}) \, \Delta x_{\text{mean}}^2 = \mathrm{base\_h2} \cdot r_{\text{sq}}(\mathbf{x}), \qquad \Delta x_{\text{mean}} = \frac{\Delta x + \Delta y + \Delta z}{3}
 $$
 
-The solver precomputes or evaluates $F^{-2} = (\text{base\_h2} \cdot r_{\text{sq}})^{-2}$ directly in the upwind quadratic stencil.
+The solver precomputes or evaluates $F^{-2} = (\mathrm{base\_h2} \cdot r_{\text{sq}})^{-2}$ directly in the upwind quadratic stencil.
 
 ---
 
