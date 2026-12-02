@@ -679,3 +679,60 @@ end
         @test occursin("AirTraps", xml_header)
     end
 end
+
+@testset "Voxel-Grid Defects & Surface/Vertex Projection" begin
+    # 1. Two-gate plate: opposing fronts should create a weld line in the center, not at gates
+    plate_mesh = FD.normal_mesh(GeometryBasics.Rect3f(Vec3f(0, 0, 0), Vec3f(40, 10, 2)))
+    plate_md   = FD.MeshData(plate_mesh)
+    plate_vd   = FD.VoxelData(plate_md; fullres = true, res = 40)
+
+    gates_2 = [
+        FD.ValveGate(position = FD.Point3f(2.0f0, 5.0f0, 1.0f0),  radius = 1.0f0),
+        FD.ValveGate(position = FD.Point3f(38.0f0, 5.0f0, 1.0f0), radius = 1.0f0),
+    ]
+    ft_2 = FD.solve_eikonal_fim_ka(plate_vd, gates_2)
+    defects_2 = FD.compute_voxel_defects(plate_vd, ft_2)
+
+    @test defects_2.weld_voxels isa Vector{CartesianIndex{3}}
+    @test defects_2.air_trap_voxels isa Vector{CartesianIndex{3}}
+    @test !isempty(defects_2.weld_voxels)
+    @test !isempty(defects_2.air_trap_voxels)
+
+    # Weld voxels should cluster near the meeting plane x ≈ 20, away from gates (x=2, x=38)
+    ox, _, _ = plate_vd.corner
+    dx, _, _ = plate_vd.voxel_spacing
+    weld_xs = [ox + (c[1] - 0.5) * dx for c in defects_2.weld_voxels]
+    @test all(x -> 10.0 < x < 30.0, weld_xs)
+
+    proj_2 = FD.project_voxel_to_mesh_triangles(plate_md, plate_vd, ft_2)
+    @test proj_2.masks.weld_lines isa Vector{Int}
+    @test proj_2.masks.air_traps isa Vector{Int}
+    @test !isempty(proj_2.masks.weld_lines)
+    @test !isempty(proj_2.masks.air_traps)
+    @test issorted(proj_2.masks.weld_lines) && allunique(proj_2.masks.weld_lines)
+    @test issorted(proj_2.masks.air_traps)  && allunique(proj_2.masks.air_traps)
+    @test all(idx -> 1 <= idx <= length(plate_md.mesh.faces), proj_2.masks.weld_lines)
+
+    # Layered FOT must accept Vector{Int} face-index weld_lines
+    lfot = FD.compute_triangle_layered_fot(proj_2; n_layers = 4)
+    @test size(lfot.layers) == (4, length(plate_md.mesh.faces))
+
+    # 2. Single-gate plate: no converging opposing fronts -> no weld lines
+    gates_1 = [FD.ValveGate(position = FD.Point3f(20.0f0, 5.0f0, 1.0f0), radius = 1.5f0)]
+    ft_1 = FD.solve_eikonal_fim_ka(plate_vd, gates_1)
+    proj_1 = FD.project_voxel_to_mesh_triangles(plate_md, plate_vd, ft_1)
+    @test isempty(proj_1.masks.weld_lines)
+
+    # 3. Vertex projection: only the single closest vertex to a defect face centroid is marked
+    tri_pts = Point3f[
+        Point3f(0, 0, 0),
+        Point3f(10, 0, 0),
+        Point3f(1, 0.5, 0),
+    ]
+    tri_faces = GeometryBasics.TriangleFace{Int}[GeometryBasics.TriangleFace(1, 2, 3)]
+    tri_mesh = GeometryBasics.mesh(tri_pts, tri_faces)
+    v_marked = FD.project_defects_to_vertices(tri_mesh, [1])
+    @test length(v_marked) == 1
+    # Centroid is (11/3, 0.5/3, 0) ≈ (3.67, 0.17, 0); closest vertex is #3 at (1, 0.5, 0)
+    @test v_marked == [3]
+end

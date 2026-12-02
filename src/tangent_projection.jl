@@ -52,6 +52,206 @@ end
     end
 end
 
+function _to_face_mask(mask_or_indices, n_items::Int)::BitVector
+    out = falses(n_items)
+    if mask_or_indices isa AbstractVector{Bool}
+        len = min(length(mask_or_indices), n_items)
+        @inbounds for i in 1:len
+            out[i] = mask_or_indices[i]
+        end
+    elseif mask_or_indices isa AbstractVector{<:Integer}
+        @inbounds for idx in mask_or_indices
+            1 <= idx <= n_items && (out[idx] = true)
+        end
+    end
+    return out
+end
+
+"""
+    compute_voxel_defects(
+        voxeldata::VoxelData,
+        fill_time::AbstractArray{T1, 3};
+        weld_dot_thresh::Real = -0.3
+    ) -> NamedTuple{(:weld_voxels, :air_trap_voxels), Tuple{Vector{CartesianIndex{3}}, Vector{CartesianIndex{3}}}}
+
+Detects weld lines (converging opposing flow fronts) and air traps (local maxima of
+`fill_time`) directly on the 3D interior voxel grid to avoid surface-projection false
+positives across rib faces and T-junctions.
+"""
+function compute_voxel_defects(
+    voxeldata::VoxelData,
+    fill_time::AbstractArray{T1, 3};
+    weld_dot_thresh::Real = -0.3
+) where {T1<:Real}
+    grid = voxeldata.grid
+    spacing_raw = voxeldata.voxel_spacing
+    T = float(promote_type(T1, eltype(spacing_raw)))
+    nx, ny, nz = size(grid)
+    dx, dy, dz = T(spacing_raw[1]), T(spacing_raw[2]), T(spacing_raw[3])
+    w_thresh = T(weld_dot_thresh)
+
+    grads = fill(zero(SVector{3, T}), nx, ny, nz)
+    Threads.@threads for k in 1:nz
+        @inbounds for j in 1:ny, i in 1:nx
+            if grid[i, j, k] && isfinite(fill_time[i, j, k])
+                grads[i, j, k] = voxel_gradient_at(i, j, k, fill_time, grid, dx, dy, dz)
+            end
+        end
+    end
+
+    n_threads = Threads.maxthreadid()
+    weld_tls = [CartesianIndex{3}[] for _ in 1:n_threads]
+    trap_tls = [CartesianIndex{3}[] for _ in 1:n_threads]
+
+    Threads.@threads for k in 1:nz
+        tid = Threads.threadid()
+        w_buf = weld_tls[tid]
+        t_buf = trap_tls[tid]
+
+        @inbounds for j in 1:ny, i in 1:nx
+            (grid[i, j, k] && isfinite(fill_time[i, j, k])) || continue
+            tc = T(fill_time[i, j, k])
+            u_c = grads[i, j, k]
+            has_u = norm(u_c) > T(1e-6)
+
+            has_nbr = false
+            is_local_max = tc > zero(T)
+            is_weld = false
+
+            for dk in -1:1
+                kk = k + dk
+                (1 <= kk <= nz) || continue
+                for dj in -1:1
+                    jj = j + dj
+                    (1 <= jj <= ny) || continue
+                    for di in -1:1
+                        (di == 0 && dj == 0 && dk == 0) && continue
+                        ii = i + di
+                        (1 <= ii <= nx) || continue
+                        (grid[ii, jj, kk] && isfinite(fill_time[ii, jj, kk])) || continue
+
+                        has_nbr = true
+                        tn = T(fill_time[ii, jj, kk])
+                        if tn > tc
+                            is_local_max = false
+                        end
+
+                        if has_u && !is_weld
+                            u_n = grads[ii, jj, kk]
+                            if norm(u_n) > T(1e-6) && dot(u_c, u_n) < w_thresh
+                                delta = SVector{3, T}(T(di) * dx, T(dj) * dy, T(dk) * dz)
+                                # Require converging fronts (excludes diverging flow around gates)
+                                if dot(u_n - u_c, delta) < zero(T)
+                                    is_weld = true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            c = CartesianIndex(i, j, k)
+            is_weld && push!(w_buf, c)
+            (has_nbr && is_local_max) && push!(t_buf, c)
+        end
+    end
+
+    weld_voxels = reduce(vcat, weld_tls)
+    air_trap_voxels = reduce(vcat, trap_tls)
+    sort!(weld_voxels)
+    sort!(air_trap_voxels)
+
+    return (; weld_voxels, air_trap_voxels)
+end
+
+function _project_voxel_list_to_faces(
+    defect_voxels::AbstractVector{CartesianIndex{3}},
+    voxeldata::VoxelData,
+    tree::KDTree
+)::Vector{Int}
+    isempty(defect_voxels) && return Int[]
+
+    ox, oy, oz = Float32.(voxeldata.corner)
+    dx, dy, dz = Float32.(voxeldata.voxel_spacing)
+
+    face_indices = Vector{Int}(undef, length(defect_voxels))
+    @inbounds for (m, c) in enumerate(defect_voxels)
+        p = SVector{3, Float32}(
+            ox + (Float32(c[1]) - 0.5f0) * dx,
+            oy + (Float32(c[2]) - 0.5f0) * dy,
+            oz + (Float32(c[3]) - 0.5f0) * dz,
+        )
+        face_indices[m], _ = nn(tree, p)
+    end
+    sort!(face_indices)
+    unique!(face_indices)
+    return face_indices
+end
+
+"""
+    project_voxel_defects_to_faces(
+        defect_voxels::AbstractVector{CartesianIndex{3}},
+        voxeldata::VoxelData,
+        tri_centroids::AbstractVector{<:SVector{3}}
+    ) -> Vector{Int}
+
+Projects a list of defect voxel indices onto the nearest surface triangles, returning
+sorted unique 1-based face indices.
+"""
+function project_voxel_defects_to_faces(
+    defect_voxels::AbstractVector{CartesianIndex{3}},
+    voxeldata::VoxelData,
+    tri_centroids::AbstractVector{<:SVector{3}}
+)::Vector{Int}
+    (isempty(defect_voxels) || isempty(tri_centroids)) && return Int[]
+    centroids_f32 = SVector{3, Float32}[SVector{3, Float32}(c) for c in tri_centroids]
+    return _project_voxel_list_to_faces(defect_voxels, voxeldata, KDTree(centroids_f32))
+end
+
+"""
+    project_defects_to_vertices(
+        mesh::GeometryBasics.AbstractMesh,
+        defect_faces::AbstractVector{<:Integer}
+    ) -> Vector{Int}
+
+Projects face-indexed defects onto mesh vertices by marking only the single closest
+vertex to each defect face centroid. Returns sorted unique 1-based vertex indices.
+"""
+function project_defects_to_vertices(
+    mesh::GeometryBasics.AbstractMesh,
+    defect_faces::AbstractVector{<:Integer}
+)::Vector{Int}
+    isempty(defect_faces) && return Int[]
+    coords = GeometryBasics.coordinates(mesh)
+    faces  = GeometryBasics.faces(mesh)
+    n_tris = length(faces)
+
+    vert_indices = Int[]
+    sizehint!(vert_indices, length(defect_faces))
+
+    @inbounds for f_idx in defect_faces
+        (1 <= f_idx <= n_tris) || continue
+        f = faces[f_idx]
+        v1, v2, v3 = convert(Int, f[1]), convert(Int, f[2]), convert(Int, f[3])
+        p1, p2, p3 = coords[v1], coords[v2], coords[v3]
+        c = (p1 + p2 + p3) / 3.0f0
+
+        d1 = sum(abs2, p1 - c)
+        d2 = sum(abs2, p2 - c)
+        d3 = sum(abs2, p3 - c)
+
+        best_v = d1 <= d2 ? (d1 <= d3 ? v1 : v3) : (d2 <= d3 ? v2 : v3)
+        push!(vert_indices, best_v)
+    end
+
+    sort!(vert_indices)
+    unique!(vert_indices)
+    return vert_indices
+end
+
+project_defects_to_vertices(md::MeshData, defect_faces::AbstractVector{<:Integer}) =
+    project_defects_to_vertices(md.mesh, defect_faces)
+
 """
     project_voxel_to_mesh_triangles(
     meshdata::MeshData,
@@ -195,14 +395,11 @@ function project_voxel_to_mesh_triangles(
 
     refine_wall_thickness_raycast!(tri_thickness, meshdata,tri_centroids, tri_normals, dx)
 
-    # Pass 2 (Parallel): Surface divergence and defect masks using lock-free CSR adjacency
-    tri_div        = zeros(T, n_tris)
-    weld_vec       = Vector{Bool}(undef, n_tris)
-    meld_vec       = Vector{Bool}(undef, n_tris)
-    trap_vec       = Vector{Bool}(undef, n_tris)
-    div_vec        = Vector{Bool}(undef, n_tris)
+    # Pass 2 (Parallel): Surface divergence and surface meld/divergence masks using lock-free CSR adjacency
+    tri_div  = zeros(T, n_tris)
+    meld_vec = Vector{Bool}(undef, n_tris)
+    div_vec  = Vector{Bool}(undef, n_tris)
 
-    w_thresh = T(weld_dot_thresh)
     m_thresh = T(meld_dot_thresh)
     d_thresh = T(div_thresh)
 
@@ -213,19 +410,15 @@ function project_voxel_to_mesh_triangles(
             c_c   = tri_centroids[idx]
             has_u = isfinite(tc) && norm(u_c) > T(1e-6)
 
-            nbrs         = tri_neighbors(adj, idx)
-            min_dot      = one(T)
-            is_local_max = !isempty(nbrs)
-            div_acc      = zero(T)
-            n_nbrs       = 0
+            nbrs    = tri_neighbors(adj, idx)
+            min_dot = one(T)
+            div_acc = zero(T)
+            n_nbrs  = 0
 
             for nbr_i32 in nbrs
                 nbr = Int(nbr_i32)
                 tn  = tri_time[nbr]
                 isfinite(tn) || continue
-                if tn > tc
-                    is_local_max = false
-                end
 
                 u_n = tri_flow_dir[nbr]
                 if has_u && norm(u_n) > T(1e-6)
@@ -243,10 +436,7 @@ function project_voxel_to_mesh_triangles(
                 end
             end
 
-            trap_vec[idx] = has_u && is_local_max && tc > zero(T)
-            is_weld       = has_u && (min_dot < w_thresh)
-            weld_vec[idx] = is_weld
-            meld_vec[idx] = has_u && !is_weld && (min_dot < m_thresh)
+            meld_vec[idx] = has_u && (min_dot < m_thresh)
 
             if n_nbrs > 0
                 d_val        = div_acc / T(n_nbrs)
@@ -258,20 +448,33 @@ function project_voxel_to_mesh_triangles(
         end
     end
 
+    # Pass 3: Compute weld lines & air traps on the 3D voxel grid, then project to surface faces
+    voxel_defects = compute_voxel_defects(voxeldata, fill_time; weld_dot_thresh = weld_dot_thresh)
+    if isempty(tri_centroids)
+        weld_faces     = Int[]
+        air_trap_faces = Int[]
+    else
+        centroids_f32 = SVector{3, Float32}[SVector{3, Float32}(c) for c in tri_centroids]
+        tri_tree = KDTree(centroids_f32)
+        weld_faces     = _project_voxel_list_to_faces(voxel_defects.weld_voxels, voxeldata, tri_tree)
+        air_trap_faces = _project_voxel_list_to_faces(voxel_defects.air_trap_voxels, voxeldata, tri_tree)
+    end
+
     masks = (;
-        weld_lines     = BitVector(weld_vec),
+        weld_lines     = weld_faces,
         meld_lines     = BitVector(meld_vec),
-        air_traps      = BitVector(trap_vec),
+        air_traps      = air_trap_faces,
         diverging_flow = BitVector(div_vec)
     )
 
     return (;
-        centroids  = tri_centroids,
-        normals    = tri_normals,
-        fill_time  = tri_time,
-        flow_dir   = tri_flow_dir,
-        thickness  = tri_thickness,
-        divergence = tri_div,
+        centroids     = tri_centroids,
+        normals       = tri_normals,
+        fill_time     = tri_time,
+        flow_dir      = tri_flow_dir,
+        thickness     = tri_thickness,
+        divergence    = tri_div,
+        voxel_defects = voxel_defects,
         masks
     )
 end
@@ -467,6 +670,7 @@ function compute_triangle_layered_fot!(
 
     n_layers = nlayers(dest)
     n_tris   = length(flow_dirs)
+    is_weld_mask = _to_face_mask(welds, n_tris)
     @assert size(dest.layers) == (n_layers, n_tris) "LayeredFOT size mismatch: expected ($n_layers, $n_tris), got $(size(dest.layers))"
     @assert length(dest.shell_avg) == n_tris
 
@@ -503,7 +707,7 @@ function compute_triangle_layered_fot!(
             end
 
             e2      = normalize(cross(e3, e1))
-            is_weld = welds[idx]
+            is_weld = is_weld_mask[idx]
             div_u   = divs[idx]
 
             h_ratio = thicknesses === nothing ? one(T) : clamp(T(thicknesses[idx]) / max(h_ref, T(1e-4)), T(0.5), T(2.0))

@@ -976,10 +976,12 @@ function setup_diagnostic_overlays_3d!(state::AppState)
         centroids = st.centroids
         normals   = st.normals
         flow_dirs = st.flow_dir
-        weld_mask = st.masks.weld_lines
+        weld_raw  = st.masks.weld_lines
+        weld_inds = weld_raw isa AbstractVector{Bool} ? findall(weld_raw) : weld_raw
+        n_tris    = length(centroids)
 
-        @inbounds for i in eachindex(centroids)
-            weld_mask[i] || continue
+        @inbounds for i in weld_inds
+            (1 <= i <= n_tris) || continue
 
             n = normals[i]
             u = flow_dirs[i]
@@ -1017,10 +1019,12 @@ function setup_diagnostic_overlays_3d!(state::AppState)
         normal_offset = 0.15f0 * dx
         centroids = st.centroids
         normals   = st.normals
-        air_mask  = st.masks.air_traps
+        air_raw   = st.masks.air_traps
+        air_inds  = air_raw isa AbstractVector{Bool} ? findall(air_raw) : air_raw
+        n_tris    = length(centroids)
 
-        @inbounds for i in eachindex(centroids)
-            air_mask[i] && push!(pts, Point3f(centroids[i] + normal_offset * normals[i]))
+        @inbounds for i in air_inds
+            (1 <= i <= n_tris) && push!(pts, Point3f(centroids[i] + normal_offset * normals[i]))
         end
         return pts
     end

@@ -387,8 +387,8 @@ function build_surface_streamlines(
     neighbors = md.adj.neighbors
     centroids = st.centroids
     normals   = st.normals
-    weld_mask = st.masks.weld_lines
-    air_mask  = st.masks.air_traps
+    weld_mask = _to_face_mask(st.masks.weld_lines, n_tris)
+    air_mask  = _to_face_mask(st.masks.air_traps, n_tris)
 
     # Helper: find adjacent triangle across opposite edge (va, vb) using `md.adj`
     @inline function step_across_edge(tri_idx, va, vb)::Int
