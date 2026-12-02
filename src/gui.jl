@@ -21,7 +21,7 @@ Base.@kwdef mutable struct AppState
 
     # Voxelization & Solver State
     res::Observable{Int}                                    # Max axis voxels
-    max_voxel_res::Int = 5_000
+    max_voxel_res::Int = 5_000                              # Upper limit of voxel resolution
     voxel_confirmed::Observable{Bool}                       # Solver confirmation flag
     voxeldata::Observable{VoxelData}                        # Voxelized part grid
     gates::Observable{Vector{ValveGate}}                    # Interactive valve gates
@@ -56,12 +56,12 @@ Base.@kwdef mutable struct AppState
     flow_line_half_len::Observable{Float64}                 # Flow segment half-length
 
     # Material & FOT Reconstruction State
-    polymer::Observable{Symbol} = Observable(:pa6)
-    fiber::Observable{Symbol} = Observable(:gf)
-    fiber_wt_fraction::Observable{Float32} = Observable(0.3f0)
-    material_params::Observable{FiberMaterialParams}
-    num_half_thk_layers::Observable{Int} = Observable(9)
-    tri_fot::Observable{LayeredFOT{Float32}}
+    polymer::Observable{Symbol} = Observable(:pa6)         # polymer matrix (:pa6, :pc etc)
+    fiber::Observable{Symbol} = Observable(:gf)            # fiber type (:GF or :CF)
+    fiber_wt_fraction::Observable{Float32} = Observable(0.3f0) #Fiber weight fraction
+    material_params::Observable{FiberMaterialParams}       # full material parameters
+    num_half_thk_layers::Observable{Int} = Observable(9)   # number of layers pe half wall thickness
+    tri_fot::Observable{LayeredFOT{Float32}}               # fiber orientation tensors per triangle (num layers x num triangles)
     vertex_fot::Observable{LayeredFOT{Float32}}
 
     # Interactive Input & FOT Probe State
@@ -1962,10 +1962,12 @@ function build_material_selector!(state::AppState)
     )
     gl.parent = state.fig
 
-    polymer_matrix_options = collect(zip(
-        ["PC", "ABS", "PA6", "PA66", "PP", "PMMA", "PET", "PEEK", "PBT", "PPS"],
-        [:pc,  :abs,  :pa6,  :pa66,  :pp,  :pmma,  :pet,  :peek,  :pbt,  :pps],
-    ))
+    # polymer_matrix_options = collect(zip(
+    #     ["PC", "ABS", "PA6", "PA66", "PP", "PMMA", "PET", "PEEK", "PBT", "PPS"],
+    #     [:pc,  :abs,  :pa6,  :pa66,  :pp,  :pmma,  :pet,  :peek,  :pbt,  :pps],
+    # ))
+    polymer_matrix_options = [(v[1], k) for (k, v) in DB_POLYMER]
+
 
     fiber_type_options = collect(zip(
         ["GF", "CF"],

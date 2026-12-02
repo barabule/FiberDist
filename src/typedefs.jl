@@ -308,10 +308,29 @@ function fiber_material_preset(
 end
 
 
-function check_is_amorphous(polymer::Symbol)
-    return polymer in (:pc, :abs, :pmma, :pei, :psu)
+
+function make_polymer_db()
+    fn_polymers = joinpath(pkgdir(@__MODULE__), "assets", "polymers.txt")
+    polydb = Dict{Symbol, Tuple{String, Bool}}()
+
+    lines = readlines(fn_polymers)
+    for line in lines
+        startswith(line, "#") && continue
+        toks = split(line, ',') .|> strip
+        length(toks)<=2 && continue
+        k = Symbol(toks[1])
+        n = toks[2]
+        b = contains("true", toks[3]) ? true : false
+        push!(polydb, k => (n, b))
+    end
+    polydb
 end
 
+const DB_POLYMER = make_polymer_db()
+
+function check_is_amorphous(polymer::Symbol)
+    return last(DB_POLYMER[polymer])
+end
 
 
 """
@@ -349,3 +368,10 @@ nitems(f::LayeredFOT)  = length(f.shell_avg)
 # Zero-allocation through-thickness profile at element/vertex `i`
 @inline Base.getindex(f::LayeredFOT, i::Int) = @view f.layers[:, i]
 @inline Base.getindex(f::LayeredFOT, l::Int, i::Int) = f.layers[l, i]
+
+
+
+#### POLYMERS
+
+
+
