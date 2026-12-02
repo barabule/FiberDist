@@ -21,6 +21,7 @@ Base.@kwdef mutable struct AppState
 
     # Voxelization & Solver State
     res::Observable{Int}                                    # Max axis voxels
+    max_voxel_res::Int = 5_000
     voxel_confirmed::Observable{Bool}                       # Solver confirmation flag
     voxeldata::Observable{VoxelData}                        # Voxelized part grid
     gates::Observable{Vector{ValveGate}}                    # Interactive valve gates
@@ -1530,7 +1531,7 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
 
     on(tb_res.stored_string) do s
         val = tryparse(Int, strip(s))
-        if val !== nothing && 10 <= val <= 1000
+        if val !== nothing && 10 <= val <= state.max_voxel_res
             state.voxel_confirmed[] = false
             state.res[] != val && (state.res[] = val)
         end
