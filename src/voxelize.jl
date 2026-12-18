@@ -370,6 +370,48 @@ function _ridge_propagate_thickness!(
         end
     end
 
+    # Post-ridge cleanup: promote isolated r_sq <= 2 staircasing/tip voxels from 3×3×3 solid neighbors
+    # (2 passes, zero full-grid copy, race-free via per-thread update lists)
+    thr_updates = [Tuple{Int, UInt16}[] for _ in 1:Threads.maxthreadid()]
+    for _ in 1:2
+        foreach(empty!, thr_updates)
+        Threads.@threads for k in 1:nz
+            tid = Threads.threadid()
+            local_upd = thr_updates[tid]
+            k_lo, k_hi = max(1, k - 1), min(nz, k + 1)
+            @inbounds for j in 1:ny
+                j_lo, j_hi = max(1, j - 1), min(ny, j + 1)
+                for i in 1:nx
+                    mask[i, j, k] || continue
+                    cur = thick_r_sq[i, j, k]
+                    cur > UInt16(2) && continue
+
+                    best = cur
+                    i_lo, i_hi = max(1, i - 1), min(nx, i + 1)
+                    for kk in k_lo:k_hi, jj in j_lo:j_hi, ii in i_lo:i_hi
+                        if mask[ii, jj, kk]
+                            v = thick_r_sq[ii, jj, kk]
+                            v > best && (best = v)
+                        end
+                    end
+                    if best > cur
+                        lin = i + (j - 1) * nx + (k - 1) * nx * ny
+                        push!(local_upd, (lin, best))
+                    end
+                end
+            end
+        end
+        any_upd = false
+        @inbounds for local_upd in thr_updates
+            isempty(local_upd) && continue
+            any_upd = true
+            for (lin, v) in local_upd
+                thick_r_sq[lin] = v
+            end
+        end
+        any_upd || break
+    end
+
     return thick_r_sq
 end
 
