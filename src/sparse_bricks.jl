@@ -67,7 +67,7 @@ end
 function build_sparse_bricks(
     meshdata::MeshData,
     origin::Point3f,
-    dx::Float32,
+    dx::Real,
     voxel_dims::NTuple{3, Int}
 )
 

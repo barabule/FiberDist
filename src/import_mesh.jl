@@ -83,7 +83,7 @@ function estimate_cad_mesh_sizes(
 
         xmin, ymin, zmin, xmax, ymax, zmax = gmsh.model.getBoundingBox(-1, -1)
         diag = hypot(xmax - xmin, ymax - ymin, zmax - zmin)
-
+        bounds = (;xmin, xmax, ymin, ymax, zmin, zmax)
         if isfinite(diag) && diag > 0.0
             elem_sz = round(diag / Float64(diag_divisor); sigdigits = 2)
             min_sz  = round(Float64(curv_ratio) * elem_sz; sigdigits = 2)
@@ -91,9 +91,10 @@ function estimate_cad_mesh_sizes(
                 target_element_size = elem_sz,
                 min_curvature_size  = min_sz,
                 bbox_diag           = diag,
+                bounds              = bounds,
             )
         else
-            return (target_element_size = 1.0, min_curvature_size = 1.0, bbox_diag = 0.0)
+            return (target_element_size = 1.0, min_curvature_size = 1.0, bbox_diag = 0.0, bounds = bounds)
         end
     finally
         try
