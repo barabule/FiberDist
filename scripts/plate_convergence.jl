@@ -73,5 +73,4 @@ function run_plate_sweep(; Lx=100.0f0, Ly=40.0f0, t=4.0f0, resolutions=[50, 100,
     end
 end
 
-run_plate_sweep(fullres=false)
 run_plate_sweep(fullres=true)

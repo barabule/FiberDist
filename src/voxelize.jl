@@ -3,7 +3,7 @@
 
 
 """
-    VoxelData(meshdata; fullres=false, res=100)
+    VoxelData(meshdata; fullres=true, res=100)
 
 Voxelizes a Raycore acceleration structure (`meshdata.tlas`, `meshdata.mesh`) into a
 3D `BitArray` using multi-threaded Z-axis ray-casting parity (even/odd rule).
@@ -16,7 +16,7 @@ Guarantees:
 """
 function VoxelData(
     meshdata::MeshData;
-    fullres::Bool = false,
+    fullres::Bool = true,
     res::Integer = 100
 )
     bvh, mesh = meshdata.tlas, meshdata.mesh
@@ -187,7 +187,6 @@ function _ridge_propagate_thickness!(
 )
     nx, ny, nz = size(r_sq)
     max_u16 = Int64(typemax(UInt16))
-    stride2 = stride * stride
     inv_stride = 1.0 / Float64(stride)
     thick_r_sq = copy(r_sq)
 
@@ -200,27 +199,18 @@ function _ridge_propagate_thickness!(
                    (rsq >= Int64(r_sq[i, j, k-1]) && rsq >= Int64(r_sq[i, j, k+1]))
         is_ridge || continue
 
+        # Propagate across the L∞ cube of half-width `rad` (clipped to `mask`) so sharp
+        # 90° edges and corners inherit the wall's ridge thickness instead of decaying to O(dx).
         rad = ceil(Int, sqrt(Float64(rsq)) * inv_stride)
         u_val = UInt16(clamp(rsq, min_val, max_u16))
 
-        for dk in -rad:rad
-            kk = k + dk
-            (1 <= kk <= nz) || continue
-            dk2 = stride2 * dk * dk
-            for dj in -rad:rad
-                jj = j + dj
-                (1 <= jj <= ny) || continue
-                djk2 = dk2 + stride2 * dj * dj
-                djk2 > rsq && continue
-                for di in -rad:rad
-                    ii = i + di
-                    (1 <= ii <= nx) || continue
-                    if (djk2 + stride2 * di * di) <= rsq && mask[ii, jj, kk]
-                        if u_val > thick_r_sq[ii, jj, kk]
-                            thick_r_sq[ii, jj, kk] = u_val
-                        end
-                    end
-                end
+        k_lo, k_hi = max(1, k - rad), min(nz, k + rad)
+        j_lo, j_hi = max(1, j - rad), min(ny, j + rad)
+        i_lo, i_hi = max(1, i - rad), min(nx, i + rad)
+
+        for kk in k_lo:k_hi, jj in j_lo:j_hi, ii in i_lo:i_hi
+            if mask[ii, jj, kk] && u_val > thick_r_sq[ii, jj, kk]
+                thick_r_sq[ii, jj, kk] = u_val
             end
         end
     end
