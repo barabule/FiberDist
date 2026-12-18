@@ -366,6 +366,8 @@ function init_app_state()::AppState
     stats = map!(Observable{Any}(), meshdata, voxeldata, solver_gates, voxel_confirmed) do md, vd, gts, confirmed
         confirmed || return last_stats[]
         t0 = time()
+        # set_status!(state, "Solving ..."; flush = true)
+        status_label_text[] = "Solving ..."
         sol = solve_eikonal_fim_ka(vd, gts)
         res_stats = project_voxel_to_mesh_triangles(md, vd, sol)
         last_stats[] = res_stats
@@ -1588,6 +1590,7 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
         if val !== nothing && 10 <= val <= 1000 && state.res[] != val
             state.res[] = val
         end
+        
         state.voxel_confirmed[] = true
     end
     return vox_card_rect
@@ -2131,8 +2134,8 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
 
 
     opts_menu_export = zip(
-        ["Paraview VTU", "Text CSV", "Moldflow"],
-        [:vtu, :csv, :moldflow],
+        ["Paraview VTU", "Text CSV"],
+        [:vtu, :csv],
     ) |> collect
 
     menu_export_format = Menu(gl[2,2]; options = opts_menu_export, 
@@ -2170,7 +2173,7 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
     on(btn_load.clicks) do _
         filepath = pick_file(; filterlist = "jld, jld2")
         (isempty(filepath) || !isfile(filepath)) && return
-
+        set_status!(state, "Loading from $filepath"; flush = true)
         try
             raw_dict = load_project_dict(filepath)
             proj = dict_to_project(raw_dict)
