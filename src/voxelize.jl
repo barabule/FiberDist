@@ -179,6 +179,82 @@ function _edt_axis_sweep!(
     end
 end
 
+function _ridge_1d_pass!(
+    line_val::Vector{UInt16},
+    line_act::Vector{Bool},
+    line_mask::Vector{Bool},
+    dq_val::Vector{UInt16},
+    dq_end::Vector{Int},
+    n::Int,
+    inv_stride::Float64,
+    min_val::Int64,
+    max_u16::Int64
+)
+    # Forward pass
+    head = 1
+    tail = 0
+    @inbounds for i in 1:n
+        if !line_mask[i]
+            head = 1
+            tail = 0
+            continue
+        end
+        while head <= tail && dq_end[head] < i
+            head += 1
+        end
+        if line_act[i]
+            v = line_val[i]
+            if v > 1
+                u_val = UInt16(clamp(Int64(v), min_val, max_u16))
+                rad = ceil(Int, sqrt(Float64(v)) * inv_stride)
+                end_i = i + rad
+                while head <= tail && dq_val[tail] <= u_val
+                    tail -= 1
+                end
+                tail += 1
+                dq_val[tail] = u_val
+                dq_end[tail] = end_i
+            end
+        end
+        if head <= tail && dq_val[head] > line_val[i]
+            line_val[i] = dq_val[head]
+            line_act[i] = true
+        end
+    end
+
+    # Backward pass
+    head = 1
+    tail = 0
+    @inbounds for i in n:-1:1
+        if !line_mask[i]
+            head = 1
+            tail = 0
+            continue
+        end
+        while head <= tail && dq_end[head] > i
+            head += 1
+        end
+        if line_act[i]
+            v = line_val[i]
+            if v > 1
+                u_val = UInt16(clamp(Int64(v), min_val, max_u16))
+                rad = ceil(Int, sqrt(Float64(v)) * inv_stride)
+                end_i = i - rad
+                while head <= tail && dq_val[tail] <= u_val
+                    tail -= 1
+                end
+                tail += 1
+                dq_val[tail] = u_val
+                dq_end[tail] = end_i
+            end
+        end
+        if head <= tail && dq_val[head] > line_val[i]
+            line_val[i] = dq_val[head]
+            line_act[i] = true
+        end
+    end
+end
+
 function _ridge_propagate_thickness!(
     r_sq::Array{UInt16, 3},
     mask,
@@ -189,28 +265,93 @@ function _ridge_propagate_thickness!(
     max_u16 = Int64(typemax(UInt16))
     inv_stride = 1.0 / Float64(stride)
     thick_r_sq = copy(r_sq)
+    active = falses(nx, ny, nz)
 
-    @inbounds for k in 2:(nz - 1), j in 2:(ny - 1), i in 2:(nx - 1)
-        rsq = Int64(r_sq[i, j, k])
-        rsq <= 1 && continue
+    # Identify ridge voxels (local maxima along at least one axis)
+    Threads.@threads for k in 2:(nz - 1)
+        @inbounds for j in 2:(ny - 1), i in 2:(nx - 1)
+            rsq = Int64(r_sq[i, j, k])
+            rsq <= 1 && continue
+            is_ridge = (rsq >= Int64(r_sq[i-1, j, k]) && rsq >= Int64(r_sq[i+1, j, k])) ||
+                       (rsq >= Int64(r_sq[i, j-1, k]) && rsq >= Int64(r_sq[i, j+1, k])) ||
+                       (rsq >= Int64(r_sq[i, j, k-1]) && rsq >= Int64(r_sq[i, j, k+1]))
+            if is_ridge
+                active[i, j, k] = true
+            end
+        end
+    end
 
-        is_ridge = (rsq >= Int64(r_sq[i-1, j, k]) && rsq >= Int64(r_sq[i+1, j, k])) ||
-                   (rsq >= Int64(r_sq[i, j-1, k]) && rsq >= Int64(r_sq[i, j+1, k])) ||
-                   (rsq >= Int64(r_sq[i, j, k-1]) && rsq >= Int64(r_sq[i, j, k+1]))
-        is_ridge || continue
+    # Separable 3-pass O(N) L∞ ridge propagation (bounded by `mask` to never cross air)
+    # Pass 1: X-axis
+    Threads.@threads for k in 1:nz
+        lv = Vector{UInt16}(undef, nx)
+        la = Vector{Bool}(undef, nx)
+        lm = Vector{Bool}(undef, nx)
+        dqv = Vector{UInt16}(undef, nx)
+        dqe = Vector{Int}(undef, nx)
+        @inbounds for j in 1:ny
+            any_act = false
+            for i in 1:nx
+                lv[i] = thick_r_sq[i, j, k]
+                a = active[i, j, k]
+                la[i] = a
+                lm[i] = mask[i, j, k]
+                any_act |= a
+            end
+            any_act || continue
+            _ridge_1d_pass!(lv, la, lm, dqv, dqe, nx, inv_stride, min_val, max_u16)
+            for i in 1:nx
+                thick_r_sq[i, j, k] = lv[i]
+                active[i, j, k] = la[i]
+            end
+        end
+    end
 
-        # Propagate across the L∞ cube of half-width `rad` (clipped to `mask`) so sharp
-        # 90° edges and corners inherit the wall's ridge thickness instead of decaying to O(dx).
-        rad = ceil(Int, sqrt(Float64(rsq)) * inv_stride)
-        u_val = UInt16(clamp(rsq, min_val, max_u16))
+    # Pass 2: Y-axis
+    Threads.@threads for k in 1:nz
+        lv = Vector{UInt16}(undef, ny)
+        la = Vector{Bool}(undef, ny)
+        lm = Vector{Bool}(undef, ny)
+        dqv = Vector{UInt16}(undef, ny)
+        dqe = Vector{Int}(undef, ny)
+        @inbounds for i in 1:nx
+            any_act = false
+            for j in 1:ny
+                lv[j] = thick_r_sq[i, j, k]
+                a = active[i, j, k]
+                la[j] = a
+                lm[j] = mask[i, j, k]
+                any_act |= a
+            end
+            any_act || continue
+            _ridge_1d_pass!(lv, la, lm, dqv, dqe, ny, inv_stride, min_val, max_u16)
+            for j in 1:ny
+                thick_r_sq[i, j, k] = lv[j]
+                active[i, j, k] = la[j]
+            end
+        end
+    end
 
-        k_lo, k_hi = max(1, k - rad), min(nz, k + rad)
-        j_lo, j_hi = max(1, j - rad), min(ny, j + rad)
-        i_lo, i_hi = max(1, i - rad), min(nx, i + rad)
-
-        for kk in k_lo:k_hi, jj in j_lo:j_hi, ii in i_lo:i_hi
-            if mask[ii, jj, kk] && u_val > thick_r_sq[ii, jj, kk]
-                thick_r_sq[ii, jj, kk] = u_val
+    # Pass 3: Z-axis
+    Threads.@threads for j in 1:ny
+        lv = Vector{UInt16}(undef, nz)
+        la = Vector{Bool}(undef, nz)
+        lm = Vector{Bool}(undef, nz)
+        dqv = Vector{UInt16}(undef, nz)
+        dqe = Vector{Int}(undef, nz)
+        @inbounds for i in 1:nx
+            any_act = false
+            for k in 1:nz
+                lv[k] = thick_r_sq[i, j, k]
+                a = active[i, j, k]
+                la[k] = a
+                lm[k] = mask[i, j, k]
+                any_act |= a
+            end
+            any_act || continue
+            _ridge_1d_pass!(lv, la, lm, dqv, dqe, nz, inv_stride, min_val, max_u16)
+            for k in 1:nz
+                thick_r_sq[i, j, k] = lv[k]
             end
         end
     end
