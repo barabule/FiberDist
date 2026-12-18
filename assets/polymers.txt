@@ -1,5 +1,6 @@
 #polymersymbol, name, is_amorphous
 pc, PC, true
+pp, PP, false
 abs, ABS, true
 pc_abs, PC-ABS, true
 ppe_ps, PPE-PS, true
