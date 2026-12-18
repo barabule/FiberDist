@@ -60,55 +60,69 @@ function VoxelData(
     dedup_tol  = dz * T(1e-2)
 
     @info "Voxelizing mesh into $(res_x)×$(res_y)×$(res_z) BitArray grid (dx=$(round(dx; sigdigits=4)))..."
+    # 3 small, non-axis-aligned sub-voxel offsets inside the voxel footprint.
+    # Avoids landing on CAD-aligned triangle edges and breaks edge-crack ties.
+    ray_offsets = (
+        (dx * T(0.137), dy * T(0.271)),
+        (dx * T(-0.293), dy * T(0.119)),
+        (dx * T(0.156), dy * T(-0.341)),
+    )
 
     Threads.@threads for j in 1:res_y
-        hits = T[]
+        hits       = T[]
         clean_hits = T[]
-        y = corner[2] + (T(j) - T(0.5)) * dy
+        votes      = zeros(UInt8, res_z)
+        y_base     = corner[2] + (T(j) - T(0.5)) * dy
 
         for i in 1:res_x
-            x = corner[1] + (T(i) - T(0.5)) * dx
-            empty!(hits)
+            x_base = corner[1] + (T(i) - T(0.5)) * dx
+            fill!(votes, UInt8(0))
 
-            curr_z = z_start
-            while true
-                ray = Raycore.Ray(o = Point3{T}(x, y, curr_z), d = ray_dir)
-                hit_found, _, distance, _, _ = Raycore.closest_hit(bvh, ray)
-                hit_found || break
+            for (ox, oy) in ray_offsets
+                x = x_base + ox
+                y = y_base + oy
+                empty!(hits)
 
-                z_hit = curr_z + T(distance)
-                push!(hits, z_hit)
-                curr_z = z_hit + eps_step
-            end
+                curr_z = z_start
+                while true
+                    ray = Raycore.Ray(o = Point3{T}(x, y, curr_z), d = ray_dir)
+                    hit_found, _, distance, _, _ = Raycore.closest_hit(bvh, ray)
+                    hit_found || break
 
-            if length(hits) >= 2
-                sort!(hits)
-
-                # Deduplicate double-hits on shared triangle edges/vertices
-                empty!(clean_hits)
-                push!(clean_hits, hits[1])
-                for h_idx in 2:length(hits)
-                    if (hits[h_idx] - clean_hits[end]) > dedup_tol
-                        push!(clean_hits, hits[h_idx])
-                    end
+                    z_hit = curr_z + T(distance)
+                    push!(hits, z_hit)
+                    curr_z = z_hit + eps_step
                 end
 
-                n_clean = length(clean_hits)
-                for m in 1:2:(n_clean - 1)
-                    z_enter = clean_hits[m]
-                    z_exit  = clean_hits[m + 1]
-
-                    # Keep at least 1 outer air voxel (clamp to 2:(res_z - 1))
-                    k_min = clamp(ceil(Int,  (z_enter - corner[3]) / dz + T(0.5)), 2, res_z - 1)
-                    k_max = clamp(floor(Int, (z_exit  - corner[3]) / dz + T(0.5)), 2, res_z - 1)
-
-                    @inbounds for k in k_min:k_max
-                        dense_grid[i, j, k] = true
+                if length(hits) >= 2
+                    sort!(hits)
+                    empty!(clean_hits)
+                    push!(clean_hits, hits[1])
+                    for h_idx in 2:length(hits)
+                        if (hits[h_idx] - clean_hits[end]) > dedup_tol
+                            push!(clean_hits, hits[h_idx])
+                        end
                     end
+
+                    n_clean = length(clean_hits)
+                    for m in 1:2:(n_clean - 1)
+                        k_min = clamp(ceil(Int,  (clean_hits[m]     - corner[3]) / dz + T(0.5)), 2, res_z - 1)
+                        k_max = clamp(floor(Int, (clean_hits[m + 1] - corner[3]) / dz + T(0.5)), 2, res_z - 1)
+                        @inbounds for k in k_min:k_max
+                            votes[k] += UInt8(1)
+                        end
+                    end
+                end
+            end
+
+            @inbounds for k in 2:(res_z - 1)
+                if votes[k] >= UInt8(2)
+                    dense_grid[i, j, k] = true
                 end
             end
         end
     end
+
 
     grid = BitArray(dense_grid)
     voxel_spacing = (dx, dy, dz)
