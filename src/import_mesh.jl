@@ -62,10 +62,11 @@ end
         filepath::AbstractString;
         diag_divisor::Real = 100.0,
         curv_ratio::Real = 0.35,
-    ) -> NamedTuple{(:target_element_size, :min_curvature_size, :bbox_diag), Tuple{Float64, Float64, Float64}}
+    ) -> NamedTuple
 
 Imports the CAD B-Rep via Gmsh OpenCASCADE without generating a mesh, computes the
-3D bounding-box diagonal, and returns clean rounded sizing parameters
+3D bounding-box diagonal, exact solid volume (`cad_volume`), bounding-box occupancy
+(`cad_volume / bbox_volume`), and clean rounded sizing parameters
 (`target_element_size = diag / diag_divisor`, `min_curvature_size = curv_ratio * target_element_size`).
 """
 function estimate_cad_mesh_sizes(
@@ -83,7 +84,21 @@ function estimate_cad_mesh_sizes(
 
         xmin, ymin, zmin, xmax, ymax, zmax = gmsh.model.getBoundingBox(-1, -1)
         diag = hypot(xmax - xmin, ymax - ymin, zmax - zmin)
-        bounds = (;xmin, xmax, ymin, ymax, zmin, zmax)
+        bounds = (; xmin, xmax, ymin, ymax, zmin, zmax)
+
+        # Sum exact B-Rep volume across all 3D solid entities (returns 0.0 for surface-only CAD)
+        vol_entities = gmsh.model.getEntities(3)
+        cad_volume = 0.0
+        for (dim, tag) in vol_entities
+            v = gmsh.model.occ.getMass(dim, tag)
+            if isfinite(v) && v > 0.0
+                cad_volume += v
+            end
+        end
+
+        bbox_volume = (xmax - xmin) * (ymax - ymin) * (zmax - zmin)
+        occupancy = (isfinite(bbox_volume) && bbox_volume > 0.0) ? (cad_volume / bbox_volume) : 0.0
+
         if isfinite(diag) && diag > 0.0
             elem_sz = round(diag / Float64(diag_divisor); sigdigits = 2)
             min_sz  = round(Float64(curv_ratio) * elem_sz; sigdigits = 2)
@@ -92,9 +107,18 @@ function estimate_cad_mesh_sizes(
                 min_curvature_size  = min_sz,
                 bbox_diag           = diag,
                 bounds              = bounds,
+                cad_volume          = cad_volume,
+                occupancy           = occupancy,
             )
         else
-            return (target_element_size = 1.0, min_curvature_size = 1.0, bbox_diag = 0.0, bounds = bounds)
+            return (
+                target_element_size = 1.0,
+                min_curvature_size  = 1.0,
+                bbox_diag           = 0.0,
+                bounds              = bounds,
+                cad_volume          = cad_volume,
+                occupancy           = occupancy,
+            )
         end
     finally
         try
@@ -104,6 +128,7 @@ function estimate_cad_mesh_sizes(
         was_initialized || gmsh.finalize()
     end
 end
+
 
 """
     estimate_mesh_target_size(md::MeshData; diag_divisor::Real = 100.0) -> Float64

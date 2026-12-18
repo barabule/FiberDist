@@ -127,7 +127,7 @@ function VoxelData(
     grid = BitArray(dense_grid)
     voxel_spacing = (dx, dy, dz)
 
-    thickness = fullres ? compute_squared_thickness_u16(grid) : compute_halfres_thickness(grid)
+    thickness = fullres ? compute_subvoxel_thickness_f32(grid, bvh, corner, Float32(dx)) : compute_halfres_thickness(grid)
     return VoxelData(grid, thickness, voxel_spacing, corner)
 end
 
@@ -193,17 +193,25 @@ function _edt_axis_sweep!(
     end
 end
 
+@inline function _ridge_clamp_val(v::UInt16, min_val::Int64, max_u16::Int64)::UInt16
+    return UInt16(clamp(Int64(v), min_val, max_u16))
+end
+@inline function _ridge_clamp_val(v::Float32, min_val::Int64, ::Int64)::Float32
+    return max(v, Float32(min_val))
+end
+
 function _ridge_1d_pass!(
-    line_val::Vector{UInt16},
+    line_val::Vector{T},
     line_act::Vector{Bool},
     line_mask::Vector{Bool},
-    dq_val::Vector{UInt16},
+    dq_val::Vector{T},
     dq_end::Vector{Int},
     n::Int,
     inv_stride::Float64,
     min_val::Int64,
-    max_u16::Int64
-)
+    max_u16::Int64,
+    min_ridge::T
+) where {T<:Union{UInt16, Float32}}
     # Forward pass
     head = 1
     tail = 0
@@ -218,8 +226,8 @@ function _ridge_1d_pass!(
         end
         if line_act[i]
             v = line_val[i]
-            if v > 1
-                u_val = UInt16(clamp(Int64(v), min_val, max_u16))
+            if v > min_ridge
+                u_val = _ridge_clamp_val(v, min_val, max_u16)
                 rad = ceil(Int, sqrt(Float64(v)) * inv_stride)
                 end_i = i + rad
                 while head <= tail && dq_val[tail] <= u_val
@@ -250,8 +258,8 @@ function _ridge_1d_pass!(
         end
         if line_act[i]
             v = line_val[i]
-            if v > 1
-                u_val = UInt16(clamp(Int64(v), min_val, max_u16))
+            if v > min_ridge
+                u_val = _ridge_clamp_val(v, min_val, max_u16)
                 rad = ceil(Int, sqrt(Float64(v)) * inv_stride)
                 end_i = i - rad
                 while head <= tail && dq_val[tail] <= u_val
@@ -270,25 +278,26 @@ function _ridge_1d_pass!(
 end
 
 function _ridge_propagate_thickness!(
-    r_sq::Array{UInt16, 3},
+    r_sq::Array{T, 3},
     mask,
     stride::Int,
     min_val::Int64
-)
+) where {T<:Union{UInt16, Float32}}
     nx, ny, nz = size(r_sq)
     max_u16 = Int64(typemax(UInt16))
     inv_stride = 1.0 / Float64(stride)
+    min_ridge = T === UInt16 ? UInt16(1) : Float32(0.25)
     thick_r_sq = copy(r_sq)
     active = falses(nx, ny, nz)
 
     # Identify ridge voxels (local maxima along at least one axis)
     Threads.@threads for k in 2:(nz - 1)
         @inbounds for j in 2:(ny - 1), i in 2:(nx - 1)
-            rsq = Int64(r_sq[i, j, k])
-            rsq <= 1 && continue
-            is_ridge = (rsq >= Int64(r_sq[i-1, j, k]) && rsq >= Int64(r_sq[i+1, j, k])) ||
-                       (rsq >= Int64(r_sq[i, j-1, k]) && rsq >= Int64(r_sq[i, j+1, k])) ||
-                       (rsq >= Int64(r_sq[i, j, k-1]) && rsq >= Int64(r_sq[i, j, k+1]))
+            rsq = r_sq[i, j, k]
+            rsq <= min_ridge && continue
+            is_ridge = (rsq >= r_sq[i-1, j, k] && rsq >= r_sq[i+1, j, k]) ||
+                       (rsq >= r_sq[i, j-1, k] && rsq >= r_sq[i, j+1, k]) ||
+                       (rsq >= r_sq[i, j, k-1] && rsq >= r_sq[i, j, k+1])
             if is_ridge
                 active[i, j, k] = true
             end
@@ -298,10 +307,10 @@ function _ridge_propagate_thickness!(
     # Separable 3-pass O(N) L∞ ridge propagation (bounded by `mask` to never cross air)
     # Pass 1: X-axis
     Threads.@threads for k in 1:nz
-        lv = Vector{UInt16}(undef, nx)
+        lv = Vector{T}(undef, nx)
         la = Vector{Bool}(undef, nx)
         lm = Vector{Bool}(undef, nx)
-        dqv = Vector{UInt16}(undef, nx)
+        dqv = Vector{T}(undef, nx)
         dqe = Vector{Int}(undef, nx)
         @inbounds for j in 1:ny
             any_act = false
@@ -313,7 +322,7 @@ function _ridge_propagate_thickness!(
                 any_act |= a
             end
             any_act || continue
-            _ridge_1d_pass!(lv, la, lm, dqv, dqe, nx, inv_stride, min_val, max_u16)
+            _ridge_1d_pass!(lv, la, lm, dqv, dqe, nx, inv_stride, min_val, max_u16, min_ridge)
             for i in 1:nx
                 thick_r_sq[i, j, k] = lv[i]
                 active[i, j, k] = la[i]
@@ -323,10 +332,10 @@ function _ridge_propagate_thickness!(
 
     # Pass 2: Y-axis
     Threads.@threads for k in 1:nz
-        lv = Vector{UInt16}(undef, ny)
+        lv = Vector{T}(undef, ny)
         la = Vector{Bool}(undef, ny)
         lm = Vector{Bool}(undef, ny)
-        dqv = Vector{UInt16}(undef, ny)
+        dqv = Vector{T}(undef, ny)
         dqe = Vector{Int}(undef, ny)
         @inbounds for i in 1:nx
             any_act = false
@@ -338,7 +347,7 @@ function _ridge_propagate_thickness!(
                 any_act |= a
             end
             any_act || continue
-            _ridge_1d_pass!(lv, la, lm, dqv, dqe, ny, inv_stride, min_val, max_u16)
+            _ridge_1d_pass!(lv, la, lm, dqv, dqe, ny, inv_stride, min_val, max_u16, min_ridge)
             for j in 1:ny
                 thick_r_sq[i, j, k] = lv[j]
                 active[i, j, k] = la[j]
@@ -348,10 +357,10 @@ function _ridge_propagate_thickness!(
 
     # Pass 3: Z-axis
     Threads.@threads for j in 1:ny
-        lv = Vector{UInt16}(undef, nz)
+        lv = Vector{T}(undef, nz)
         la = Vector{Bool}(undef, nz)
         lm = Vector{Bool}(undef, nz)
-        dqv = Vector{UInt16}(undef, nz)
+        dqv = Vector{T}(undef, nz)
         dqe = Vector{Int}(undef, nz)
         @inbounds for i in 1:nx
             any_act = false
@@ -363,7 +372,7 @@ function _ridge_propagate_thickness!(
                 any_act |= a
             end
             any_act || continue
-            _ridge_1d_pass!(lv, la, lm, dqv, dqe, nz, inv_stride, min_val, max_u16)
+            _ridge_1d_pass!(lv, la, lm, dqv, dqe, nz, inv_stride, min_val, max_u16, min_ridge)
             for k in 1:nz
                 thick_r_sq[i, j, k] = lv[k]
             end
@@ -372,7 +381,8 @@ function _ridge_propagate_thickness!(
 
     # Post-ridge cleanup: promote isolated r_sq <= 2 staircasing/tip voxels from 3×3×3 solid neighbors
     # (2 passes, zero full-grid copy, race-free via per-thread update lists)
-    thr_updates = [Tuple{Int, UInt16}[] for _ in 1:Threads.maxthreadid()]
+    thr_updates = [Tuple{Int, T}[] for _ in 1:Threads.maxthreadid()]
+    cleanup_thresh = T(2)
     for _ in 1:2
         foreach(empty!, thr_updates)
         Threads.@threads for k in 1:nz
@@ -384,7 +394,7 @@ function _ridge_propagate_thickness!(
                 for i in 1:nx
                     mask[i, j, k] || continue
                     cur = thick_r_sq[i, j, k]
-                    cur > UInt16(2) && continue
+                    cur > cleanup_thresh && continue
 
                     best = cur
                     i_lo, i_hi = max(1, i - 1), min(nx, i + 1)
@@ -413,6 +423,129 @@ function _ridge_propagate_thickness!(
     end
 
     return thick_r_sq
+end
+
+@inline function _godunov_dist_unit(tx::Float32, ty::Float32, tz::Float32)::Float32
+    t1, t2, t3 = tx, ty, tz
+    if t1 > t2; t1, t2 = t2, t1; end
+    if t2 > t3; t2, t3 = t3, t2; end
+    if t1 > t2; t1, t2 = t2, t1; end
+    isfinite(t1) || return Inf32
+
+    d1 = t1 + 1.0f0
+    d1 <= t2 && return d1
+
+    s2 = t1 + t2
+    disc2 = 2.0f0 - (t1 - t2)^2
+    if disc2 >= 0.0f0
+        d2 = 0.5f0 * (s2 + sqrt(disc2))
+        d2 <= t3 && return d2
+    end
+
+    s3 = s2 + t3
+    disc3 = s3 * s3 - 3.0f0 * (t1 * t1 + t2 * t2 + t3 * t3 - 1.0f0)
+    if disc3 >= 0.0f0
+        return (s3 + sqrt(disc3)) / 3.0f0
+    end
+    return d1
+end
+
+"""
+    compute_subvoxel_thickness_f32(voxel_grid, bvh, corner, dx::Float32) -> Array{Float32, 3}
+
+Computes sub-voxel squared inscribed-sphere local thickness in `Float32` voxel units:
+1. Probes 6 axis rays from each boundary-shell solid voxel against `bvh` to recover the
+   continuous tangent-plane surface distance `1 / sqrt(∑ 1/d_axis²)`.
+2. Propagates `|∇D| = 1` inward via 4 alternating 3D Godunov Fast Sweeping passes.
+3. Applies `_ridge_propagate_thickness!` (`O(N)` separable `L∞` ridge propagation + cleanup).
+"""
+function compute_subvoxel_thickness_f32(
+    voxel_grid::BitArray{3},
+    bvh,
+    corner,
+    dx::Float32
+)
+    nx, ny, nz = size(voxel_grid)
+    ox, oy, oz = Float32(corner[1]), Float32(corner[2]), Float32(corner[3])
+    D = fill(Inf32, nx, ny, nz)
+    is_boundary = falses(nx, ny, nz)
+
+    dirs = (
+        SVector{3, Float32}( 1,  0,  0), SVector{3, Float32}(-1,  0,  0),
+        SVector{3, Float32}( 0,  1,  0), SVector{3, Float32}( 0, -1,  0),
+        SVector{3, Float32}( 0,  0,  1), SVector{3, Float32}( 0,  0, -1),
+    )
+    max_probe = 2.0f0 * dx
+
+    Threads.@threads for k in 2:(nz - 1)
+        @inbounds for j in 2:(ny - 1), i in 2:(nx - 1)
+            voxel_grid[i, j, k] || continue
+            on_bnd = !(voxel_grid[i-1, j, k] && voxel_grid[i+1, j, k] &&
+                       voxel_grid[i, j-1, k] && voxel_grid[i, j+1, k] &&
+                       voxel_grid[i, j, k-1] && voxel_grid[i, j, k+1])
+            on_bnd || continue
+            is_boundary[i, j, k] = true
+
+            orig = Point3f(ox + (i - 0.5f0) * dx, oy + (j - 0.5f0) * dx, oz + (k - 0.5f0) * dx)
+            inv_d2 = 0.0f0
+            for axis in 1:3
+                d_min = Inf32
+                for sgn in 0:1
+                    ray = Raycore.Ray(o = orig, d = dirs[2 * (axis - 1) + sgn + 1])
+                    hit, _, dist, _, _ = Raycore.closest_hit(bvh, ray)
+                    if hit && Float32(dist) < d_min
+                        d_min = Float32(dist)
+                    end
+                end
+                if d_min < max_probe
+                    d_vox = max(0.05f0, d_min / dx)
+                    inv_d2 += 1.0f0 / (d_vox * d_vox)
+                end
+            end
+            D[i, j, k] = inv_d2 > 0.0f0 ? (1.0f0 / sqrt(inv_d2)) : 0.5f0
+        end
+    end
+
+    sweeps = (
+        (2:(nx - 1), 2:(ny - 1), 2:(nz - 1)),
+        ((nx - 1):-1:2, (ny - 1):-1:2, (nz - 1):-1:2),
+        (2:(nx - 1), (ny - 1):-1:2, 2:(nz - 1)),
+        ((nx - 1):-1:2, 2:(ny - 1), (nz - 1):-1:2),
+    )
+    for (ir, jr, kr) in sweeps
+        @inbounds for k in kr, j in jr, i in ir
+            (voxel_grid[i, j, k] && !is_boundary[i, j, k]) || continue
+            tx = min(voxel_grid[i-1, j, k] ? D[i-1, j, k] : Inf32, voxel_grid[i+1, j, k] ? D[i+1, j, k] : Inf32)
+            ty = min(voxel_grid[i, j-1, k] ? D[i, j-1, k] : Inf32, voxel_grid[i, j+1, k] ? D[i, j+1, k] : Inf32)
+            tz = min(voxel_grid[i, j, k-1] ? D[i, j, k-1] : Inf32, voxel_grid[i, j, k+1] ? D[i, j, k+1] : Inf32)
+            d_new = _godunov_dist_unit(tx, ty, tz)
+            if d_new < D[i, j, k]
+                D[i, j, k] = d_new
+            end
+        end
+    end
+
+    r_sq = zeros(Float32, nx, ny, nz)
+    Threads.@threads for k in 2:(nz - 1)
+        @inbounds for j in 2:(ny - 1), i in 2:(nx - 1)
+            (voxel_grid[i, j, k] && isfinite(D[i, j, k])) || continue
+            d_self = D[i, j, k]
+            r_eff = d_self
+            # Recover sub-voxel midplane half-thickness when the medial axis lies between voxel centers
+            for (ni, nj, nk) in ((i-1,j,k), (i+1,j,k), (i,j-1,k), (i,j+1,k), (i,j,k-1), (i,j,k+1))
+                if voxel_grid[ni, nj, nk] && isfinite(D[ni, nj, nk])
+                    d_nb = D[ni, nj, nk]
+                    if d_self >= d_nb
+                        r_cand = 0.5f0 * (d_self + d_nb + 1.0f0)
+                        r_cand > r_eff && (r_eff = r_cand)
+                    end
+                end
+            end
+            r_sq[i, j, k] = r_eff * r_eff
+        end
+    end
+
+    return _ridge_propagate_thickness!(r_sq, voxel_grid, 1, Int64(0))
 end
 
 """

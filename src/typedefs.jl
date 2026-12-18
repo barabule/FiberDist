@@ -134,9 +134,9 @@ end
 
 
 
-struct VoxelData{T<:Real, A<:AbstractArray{UInt16, 3}}
+struct VoxelData{T<:Real, A<:AbstractArray{<:Real, 3}}
     grid::BitArray{3}
-    thickness::A # supports Array{UInt16, 3} or HalfResThickness
+    thickness::A # supports Array{Float32, 3}, Array{UInt16, 3}, or HalfResThickness
     voxel_spacing::Tuple{T, T, T}
     corner::StaticVector{3, T}
 
@@ -145,7 +145,7 @@ struct VoxelData{T<:Real, A<:AbstractArray{UInt16, 3}}
         thickness::A,
         vs::Tuple{T, T, T},
         CP::StaticVector{3, T}
-    ) where {T<:Real, A<:AbstractArray{UInt16, 3}}
+    ) where {T<:Real, A<:AbstractArray{<:Real, 3}}
         size(g) == size(thickness) || error("grid and thickness arrays must have the same size")
         return new{T, A}(g, thickness, vs, CP)
     end

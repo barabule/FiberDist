@@ -154,7 +154,7 @@ end
 # =============================================================================
 function _solve_eikonal_fim_cpu(
     voxel_grid::AbstractArray{Bool, 3},
-    thick_r_sq::AbstractArray{UInt16, 3},
+    thick_r_sq::AbstractArray{<:Real, 3},
     gate_voxels::AbstractVector{CartesianIndex{3}},
     voxel_spacing::NTuple{3, Real};
     tol::Float32 = 1f-5,
@@ -369,7 +369,7 @@ end
 """
     solve_eikonal_fim_ka(
         voxel_grid::AbstractArray{Bool, 3},
-        thick_r_sq::AbstractArray{UInt16, 3},
+        thick_r_sq::AbstractArray{<:Real, 3},
         gate_voxels::AbstractVector{CartesianIndex{3}},
         voxel_spacing::NTuple{3, Real};
         backend = KernelAbstractions.get_backend(thick_r_sq),
@@ -384,7 +384,7 @@ Uses a multi-threaded narrow-band active-list solver on `CPU()` and
 """
 function solve_eikonal_fim_ka(
     voxel_grid::AbstractArray{Bool, 3},
-    thick_r_sq::AbstractArray{UInt16, 3},
+    thick_r_sq::AbstractArray{<:Real, 3},
     gate_voxels::AbstractVector{CartesianIndex{3}},
     voxel_spacing::NTuple{3, Real};
     backend = KernelAbstractions.get_backend(thick_r_sq),
