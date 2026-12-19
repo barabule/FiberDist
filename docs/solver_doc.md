@@ -141,7 +141,69 @@ solve_eikonal_fim_ka(
 
 ---
 
-## 5. References
+## 5. 2.5D Coupled Dual-Skin Heat Method (`src/solve_heat.jl`)
+
+As an alternative to the 3D Cartesian voxel solver, `FiberDist` provides a **2.5D Coupled Dual-Skin Heat Method** solver (`:surface_2_5d` mode) based on *Geodesics in Heat* (Crane et al., 2013), implemented in [`src/solve_heat.jl`](../src/solve_heat.jl) and [`src/voxelize.jl`](../src/voxelize.jl). It solves directly on the closed surface triangle mesh without allocating a 3D voxel grid.
+
+### 5.1 Geometry Precomputation (`SurfaceFlowData`)
+
+Computed once per mesh in `SurfaceFlowData(md::MeshData)` ([`src/voxelize.jl`](../src/voxelize.jl)):
+
+1. **Shrinking Ball Wall Thickness (`thickness`)**: For each triangle centroid $\mathbf{p}_i$ with inward normal $\mathbf{n}_{\text{in}} = -\mathbf{n}_i$, an initial inward ray against `md.tlas` is refined iteratively using a `KDTree` + exact point-to-triangle closest point $\mathbf{q}$:
+   $$r_{\text{new}} = \frac{\|\mathbf{q} - \mathbf{p}_i\|^2}{2\,(\mathbf{q} - \mathbf{p}_i) \cdot \mathbf{n}_{\text{in}}}, \qquad h_i = 2 r$$
+2. **Opposite-Skin Coupling (`partner_idx`)**: Links each surface triangle $i$ to its opposing-wall partner triangle $j$ (guarded by opposing-normal and distance thresholds, leaving free edges and fillets uncoupled at `0`). Mapped to vertex partners `partner_v` in `_build_vertex_partners`.
+
+### 5.2 Three-Step Heat Method Formulation
+
+For local Hele-Shaw speed $F_t = h_t^2$:
+
+1. **Heat Diffusion:** Solve the symmetric positive definite (SPD) backward-Euler system:
+   $$(M + \Delta t_{\text{heat}}\, L_F)\, u = u_0$$
+   where $M$ is the lumped vertex area matrix, $L_F$ is the $F_t^2$-weighted cotangent Laplacian (using non-negative clamped half-cotangents to guarantee an M-matrix and positive heat diffusion), augmented with symmetric opposite-skin coupling penalty edges between $v$ and `partner_v[v]`. The time step is scaled to the part's bounding-box diagonal:
+   $$\Delta t_{\text{heat}} = \frac{\max\!\left(8\,\mathrm{char\_dx}^2,\; 0.015\,\mathrm{bbox\_diag}^2\right)}{\overline{F^2}}$$
+   ensuring heat reaches across large parts without `Float64` underflow.
+2. **Speed-Scaled Vector Field:** On each triangle $t$, normalize the diffused temperature gradient and scale by inverse speed:
+   $$X_t = -\frac{1}{F_t}\,\frac{\nabla_t u}{\|\nabla_t u\|}$$
+3. **Poisson Reconstruction:** Solve for arrival time $\phi$ using the exact (unclamped) cotangent stiffness $L_c$ with opposite-skin coupling edges and integrated divergence $b_i = \frac{1}{2}\sum_{t \ni i} (\mathbf{n}_t \times \mathbf{e}_{\text{opp}, i}) \cdot X_t$:
+   $$(L_c + 10^{-8} I)\, \phi = b$$
+   followed by shifting $\phi$ so the gate minimum is $0$ (plus `g.open_time` for cascade gates).
+
+### 5.3 Cholesky Caching & Spherical Gate Seeding
+
+- **One-Time Factorization (`HeatSolverCache`)**: Both `heat_factor = cholesky(Symmetric(A_heat))` and `poisson_factor = cholesky(Symmetric(A_pois))` are computed lazily once per geometry and cached in `sdata.heat_cache`. Subsequent gate moves, additions, or resizes only perform two sparse Cholesky back-substitutions per `open_time` group.
+- **Spherical Ball Gate Seeding (`_collect_gate_groups`)**: Each `ValveGate` seeds all vertices (and their `partner_v` opposite-skin counterparts) within `r_seed = max(g.radius, h_gate, 1.5 * char_dx)`, eliminating single-vertex point singularities and producing smooth, spherical contours near the gate.
+- **Surface Stats (`compute_surface_flow_stats`)**: Extracts per-triangle `fill_time`, exact tangential `flow_dir` ($\nabla_S T / \|\nabla_S T\|$), `divergence`, converging `weld_lines`, `meld_lines`, and local-maxima `air_traps` matching the downstream FOT and export contract.
+
+```julia
+solve_eikonal_surface_heat(
+    md::MeshData,
+    sdata::SurfaceFlowData,
+    gates::AbstractVector{ValveGate}
+) -> Vector{Float32}
+```
+
+---
+
+## 6. Comparison: 3D Voxel FIM vs. 2.5D Surface Heat Method
+
+| Aspect | 3D Voxel FIM (`:voxel_3d`) | 2.5D Surface Heat Method (`:surface_2_5d`) |
+|---|---|---|
+| **Domain Representation** | 3D Cartesian interior voxel grid (`VoxelData`) | Closed surface triangle mesh + `partner_idx` (`SurfaceFlowData`) |
+| **Memory Footprint** | $O(N_x N_y N_z)$ — grows rapidly on large, thin-walled parts | $O(N_{\text{verts}})$ — low, independent of part aspect ratio |
+| **Thin Ribs & High Aspect Ratios** | Limited by voxel size $\Delta x$; thin ribs can quantize or disconnect | Resolves arbitrary thin walls/ribs via Shrinking Ball $h$ without 3D grid resolution limits |
+| **Grid Anisotropy** | Can exhibit 4-fold Cartesian axis bias on revolved/curved thin walls | Mesh-intrinsic cotangent operators; isotropic on good surface meshes |
+| **Gate Re-Solve Speed** | Re-runs parallel 3D FIM sweeps per gate edit | **Fastest** — reuses cached Cholesky factors (two back-substitutions per gate group) |
+| **Volumetric & Gate Accuracy** | Models true 3D interior flow around thick bosses, intersections, and gate entry | Approximates thin-shell Hele-Shaw flow; diffuses across sharp $h^2$ jumps and smooths near thick 3D junctions |
+| **Cascade Valve Gates (`open_time > 0`)** | Native single solve with time-ordered Dirichlet seeds | Requires one pair of back-substitutions per distinct `open_time` group and elementwise `min` |
+| **GPU Acceleration** | Supported via `KernelAbstractions.jl` (`CUDABackend`, etc.) | CPU sparse Cholesky (`SuiteSparse` / `CHOLMOD`) |
+
+### When to Use Each
+- **Use 3D Voxel FIM (`3D`)** for thick, chunky, or multi-junction 3D parts where through-thickness volumetric flow around bosses/gates matters and the voxel grid fits comfortably in RAM.
+- **Use 2.5D Heat Method (`2.5D`)** for large, thin-walled, or finely ribbed parts (where a 3D voxel grid would be too coarse or too memory-intensive), or when rapid interactive gate placement/dragging is the priority.
+
+---
+
+## 7. References
 
 1. **Jeong, W.-K., & Whitaker, R. T. (2008).** *A Fast Iterative Method for Eikonal Equations.* SIAM Journal on Scientific Computing, 30(5), 2512–2534. DOI: [10.1137/060670298](https://doi.org/10.1137/060670298)
 2. **Rouy, E., & Tourin, A. (1992).** *A Viscosity Solutions Approach to Shape-From-Shading.* SIAM Journal on Numerical Analysis, 29(3), 867–884. DOI: [10.1137/0729053](https://doi.org/10.1137/0729053)
@@ -149,3 +211,4 @@ solve_eikonal_fim_ka(
 4. **Hieber, C. A., & Shen, S. F. (1980).** *A finite-element/finite-difference simulation of the injection-molding filling process.* Journal of Non-Newtonian Fluid Mechanics, 7(1), 1–32.
 5. **Felzenszwalb, P. F., & Huttenlocher, D. P. (2012).** *Distance Transforms of Sampled Functions.* Theory of Computing, 8(19), 415–428.
 6. **Hildebrand, T., & Rüegsegger, P. (1997).** *A new method for the model-independent assessment of thickness in three-dimensional images.* Journal of Microscopy, 185(1), 67–75.
+7. **Crane, K., Weischedel, C., & Wardetzky, M. (2013).** *Geodesics in Heat: A New Approach to Computing Distance Based on Heat Flow.* ACM Transactions on Graphics (TOG), 32(5), 152:1–152:11. DOI: [10.1145/2516971.2516977](https://doi.org/10.1145/2516971.2516977)
