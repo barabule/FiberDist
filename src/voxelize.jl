@@ -1261,6 +1261,7 @@ function _compute_thickness_shrinking_ball(
     return thickness, contact_pts, contact_tris
 end
 
+#= (disabled; using Shrinking Ball only for 2.5D)
 function _compute_thickness_tiled_edt(
     md::MeshData,
     centroids::Vector{SVector{3, T}},
@@ -1417,6 +1418,7 @@ function _compute_thickness_tiled_edt(
 
     return thickness
 end
+=#
 
 function _build_partner_links(
     centroids::Vector{SVector{3, T}},
@@ -1526,17 +1528,18 @@ function SurfaceFlowData(
 
     tri_tree = KDTree(centroids)
 
-    if thickness_method === :shrinking_ball
-        thickness, contact_pts, contact_tris = _compute_thickness_shrinking_ball(
-            md, centroids, normals, tri_tree, char_dx
-        )
-        _fill_missing_thickness!(thickness, md.adj, char_dx)
-        partner_idx = _build_partner_links(
-            centroids, normals, thickness, tri_tree, char_dx;
-            contact_pts = contact_pts,
-            contact_tris = contact_tris,
-            min_opposing_dot = Float32(min_opposing_dot),
-        )
+    thickness_method === :shrinking_ball || error("Only :shrinking_ball thickness_method is enabled (got :$thickness_method)")
+    thickness, contact_pts, contact_tris = _compute_thickness_shrinking_ball(
+        md, centroids, normals, tri_tree, char_dx
+    )
+    _fill_missing_thickness!(thickness, md.adj, char_dx)
+    partner_idx = _build_partner_links(
+        centroids, normals, thickness, tri_tree, char_dx;
+        contact_pts = contact_pts,
+        contact_tris = contact_tris,
+        min_opposing_dot = Float32(min_opposing_dot),
+    )
+    #= (disabled; using :shrinking_ball only)
     else
         thickness = _compute_thickness_tiled_edt(
             md, centroids, normals, char_dx;
@@ -1548,6 +1551,7 @@ function SurfaceFlowData(
             min_opposing_dot = Float32(min_opposing_dot),
         )
     end
+    =#
 
     return SurfaceFlowData{Float32}(
         thickness,

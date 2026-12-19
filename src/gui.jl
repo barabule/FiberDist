@@ -343,9 +343,10 @@ function run_flow_solver(
         return project_voxel_to_mesh_triangles(md, vd, sol)
     elseif mode === :surface_2_5d
         sdata = surface_data === nothing ? SurfaceFlowData(md) : surface_data
-        sol = use_heat ?
-            solve_eikonal_surface_heat(md, sdata, gts) :
-            solve_eikonal_surface_fim(md, sdata, gts)
+        sol = solve_eikonal_surface_heat(md, sdata, gts)
+        # sol = use_heat ?
+        #     solve_eikonal_surface_heat(md, sdata, gts) :
+        #     solve_eikonal_surface_fim(md, sdata, gts)
         return compute_surface_flow_stats(md, sdata, sol)
     else
         error("Solver mode :$mode is not yet implemented")
