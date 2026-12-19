@@ -3,7 +3,7 @@
 
 
 """
-    VoxelData(meshdata; fullres=true, res=100)
+    VoxelData(meshdata; res=100)
 
 Voxelizes a Raycore acceleration structure (`meshdata.tlas`, `meshdata.mesh`) into a
 3D `BitArray` using multi-threaded Z-axis ray-casting parity (even/odd rule).
@@ -11,12 +11,10 @@ Voxelizes a Raycore acceleration structure (`meshdata.tlas`, `meshdata.mesh`) in
 Guarantees:
 - At least 1 full layer of exterior air voxels (`false`) surrounding the geometry on all 6 sides
   (required so the 3D EDT detects all exterior mold walls accurately).
-- Even grid dimensions `(res_x, res_y, res_z)` so 2× half-resolution thickness indexing
-  aligns cleanly with zero boundary remainder.
+- Even grid dimensions `(res_x, res_y, res_z)`.
 """
 function VoxelData(
     meshdata::MeshData;
-    fullres::Bool = true,
     res::Integer = 100
 )
     bvh, mesh = meshdata.tlas, meshdata.mesh
@@ -127,7 +125,7 @@ function VoxelData(
     grid = BitArray(dense_grid)
     voxel_spacing = (dx, dy, dz)
 
-    thickness = fullres ? compute_subvoxel_thickness_f32(grid, bvh, corner, Float32(dx)) : compute_halfres_thickness(grid)
+    thickness = compute_subvoxel_thickness_f32(grid, bvh, corner, Float32(dx))
     return VoxelData(grid, thickness, voxel_spacing, corner)
 end
 
@@ -666,85 +664,6 @@ function edt_1d_parabolic_strided!(
     end
     return nothing
 end
-
-function compute_halfres_thickness(grid::BitArray{3})
-    full_dims = size(grid)
-    fnx, fny, fnz = full_dims
-    cnx, cny, cnz = cld(fnx, 2), cld(fny, 2), cld(fnz, 2)
-
-    INF_SQ  = Int64(fnx)^2 + Int64(fny)^2 + Int64(fnz)^2 + Int64(1)
-    MAX_U16 = Int64(typemax(UInt16))
-
-    r_sq        = zeros(UInt16, cnx, cny, cnz)
-    coarse_mask = falses(cnx, cny, cnz)
-
-    # Pass 1: Full-resolution X-EDT, strided into coarse (cnx, cny, cnz)
-    # A coarse 2x2x2 block is interior-solid iff > 4 of its 8 fine voxels are solid
-    # (so a 1-voxel exterior air margin in grid remains an air boundary in coarse_mask)
-    Threads.@threads for ck in 1:cnz
-        f = Vector{Int64}(undef, fnx)
-        d = Vector{Int64}(undef, fnx)
-        v = Vector{Int32}(undef, fnx)
-        z = Vector{Float64}(undef, fnx + 1)
-
-        k0, k1 = 2ck - 1, min(2ck, fnz)
-        @inbounds for cj in 1:cny
-            j0, j1 = 2cj - 1, min(2cj, fny)
-
-            for ci in 1:cnx
-                i0, i1 = 2ci - 1, min(2ci, fnx)
-                solid_cnt = 0
-                for fk in k0:k1, fj in j0:j1, fi in i0:i1
-                    solid_cnt += Int(grid[fi, fj, fk])
-                end
-                is_solid = solid_cnt > 4
-                coarse_mask[ci, cj, ck] = is_solid
-                r_sq[ci, cj, ck] = is_solid ? typemax(UInt16) : UInt16(0)
-            end
-
-            for fk in k0:k1, fj in j0:j1
-                any_solid = false
-                for fi in 1:fnx
-                    if grid[fi, fj, fk]
-                        f[fi] = INF_SQ
-                        any_solid = true
-                    else
-                        f[fi] = Int64(0)
-                    end
-                end
-                any_solid || continue
-
-                edt_1d_parabolic_strided!(f, d, v, z, fnx, 1, INF_SQ)
-
-                for ci in 1:cnx
-                    coarse_mask[ci, cj, ck] || continue
-                    i0, i1 = 2ci - 1, min(2ci, fnx)
-
-                    s0 = grid[i0, fj, fk]
-                    s1 = (i1 > i0) && grid[i1, fj, fk]
-                    (s0 || s1) || continue
-
-                    d_x = (s0 && s1) ? max(d[i0], d[i1]) :
-                          s0         ? d[i0] : d[i1]
-
-                    u_x = UInt16(clamp(max(d_x, Int64(1)), Int64(1), MAX_U16))
-                    if u_x < r_sq[ci, cj, ck]
-                        r_sq[ci, cj, ck] = u_x
-                    end
-                end
-            end
-        end
-    end
-
-    # Passes 2 & 3: Y- and Z-axes on coarse grid with stride = 2 (in fine squared-voxel units)
-    _edt_axis_sweep!(r_sq, coarse_mask, 2, 2, Int64(1), INF_SQ)
-    _edt_axis_sweep!(r_sq, coarse_mask, 3, 2, Int64(1), INF_SQ)
-
-    # 4. Hildebrand–Rüegsegger ridge propagation (each coarse step = 2 fine voxels)
-    thick_coarse = _ridge_propagate_thickness!(r_sq, coarse_mask, 2, Int64(1))
-    return HalfResThickness(thick_coarse, full_dims)
-end
-
 
 
 @inline function _voxel_dist_sq(

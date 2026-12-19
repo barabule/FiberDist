@@ -99,7 +99,7 @@ For GPU backends (e.g., `CUDABackend()`, `MetalBackend()`, `ROCBackend()`), `sol
 3. **Buffer Swap & Convergence:**
    - Synchronizes the device, checks `changed`, copies `T_cur` to `T_next`, and swaps `act_cur` and `act_nxt`.
 
-Both full-resolution (`Array{UInt16, 3}`) and half-resolution (`HalfResThickness`, adapted via `Adapt.adapt_structure`) thickness fields are supported on CPU and GPU backends.
+Both `Array{Float32, 3}` and `Array{UInt16, 3}` thickness fields are supported on CPU and GPU backends.
 
 ---
 
@@ -131,7 +131,7 @@ solve_eikonal_fim_ka(
 | Parameter | Description | Default |
 |---|---|---|
 | `voxel_grid` | 3D boolean interior solid mask | — |
-| `thick_r_sq` | Squared inscribed-sphere radius in voxel units (`Array{UInt16, 3}` or `HalfResThickness`) | — |
+| `thick_r_sq` | Squared inscribed-sphere radius in voxel units (`Array{Float32, 3}` or `Array{UInt16, 3}`) | — |
 | `gate_voxels` | Seed voxel coordinates ($T = 0$) | — |
 | `voxel_spacing` | Physical voxel dimensions $(\Delta x, \Delta y, \Delta z)$ | — |
 | `backend` | `KernelAbstractions` execution backend (`CPU()`, `CUDABackend()`, etc.) | Inferred from `thick_r_sq` |

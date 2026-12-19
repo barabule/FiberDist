@@ -162,10 +162,8 @@ end
 
     fn = "../assets/plate_with_ribs.step"
     meshdata = FD.load_step_mesh_as_surface(fn)
-    voxeldata = FD.VoxelData(meshdata; fullres = true)
+    voxeldata = FD.VoxelData(meshdata)
     @test size(voxeldata.grid) == size(voxeldata.thickness)
-    # voxeldata = FD.VoxelData(meshdata; fullres = false)
-    # @test size(voxeldata.grid) == size(voxeldata.thickness)
     @test size(voxeldata.grid)[1] >= 100
 
     wt = FD.wallthickness(voxeldata, 25)
@@ -201,17 +199,7 @@ end
     layered_fot = FD.compute_triangle_layered_fot(meshproj)
 
     # @test size(layered_fot.layers.a11)[1] == length(meshdata.mesh.faces)
-    @test size(layered_fot.layers)[2] ==length(meshdata.mesh.faces)
-    #half res
-    voxeldata = FD.VoxelData(meshdata; fullres = false)
-    @test size(voxeldata.grid) == size(voxeldata.thickness)
-    fill_time = FD.solve_eikonal_fim_ka(voxeldata, gates)
-    actual_fill_time = fill_time[isfinite.(fill_time)]
-    (tmin, tmax) = extrema(actual_fill_time)
-    @info "tmin = $tmin, tmax = $tmax"
-    @test length(actual_fill_time) == sum(voxeldata.grid)
-
-
+    @test size(layered_fot.layers)[2] == length(meshdata.mesh.faces)
 end
 
 @testset "Stepped Plate Fill Time, Projection & FOT" verbose = true begin
@@ -267,7 +255,7 @@ end
     meshdata = FD.MeshData(mesh)
     n_faces  = length(meshdata.mesh.faces)
 
-    # Precompute CSR adjacency once and reuse across fullres = true/false runs
+    # Precompute CSR adjacency once
     adj = FD.MeshAdjacency(meshdata.mesh)
 
     function world_to_voxel(vd, p)
@@ -281,101 +269,96 @@ end
 
     nearest_tri(centroids, target) = argmin([sum(abs2, c - target) for c in centroids])
 
-    @testset "Resolution (fullres = $fullres)" for fullres in (true, false)
-        voxeldata = FD.VoxelData(meshdata; fullres = fullres)
-        @test size(voxeldata.grid) == size(voxeldata.thickness)
+    voxeldata = FD.VoxelData(meshdata)
+    @test size(voxeldata.grid) == size(voxeldata.thickness)
 
-        # Gate at the middle of the 50x50 plate (x = 0, y = 25, z = 1.0)
-        gates = [FD.ValveGate(position = FD.Point3f(0.0f0, 25.0f0, 1.0f0), radius = 2.0f0)]
+    # Gate at the middle of the 50x50 plate (x = 0, y = 25, z = 1.0)
+    gates = [FD.ValveGate(position = FD.Point3f(0.0f0, 25.0f0, 1.0f0), radius = 2.0f0)]
 
-        # 2. Verify interior voxel wall thickness on thin vs. thick sides
-        ix_thin,  iy_mid, iz_thin  = world_to_voxel(voxeldata, (-15.0f0, 25.0f0, 1.0f0))
-        ix_thick, _,      iz_thick = world_to_voxel(voxeldata, ( 15.0f0, 25.0f0, 2.0f0))
+    # 2. Verify interior voxel wall thickness on thin vs. thick sides
+    ix_thin,  iy_mid, iz_thin  = world_to_voxel(voxeldata, (-15.0f0, 25.0f0, 1.0f0))
+    ix_thick, _,      iz_thick = world_to_voxel(voxeldata, ( 15.0f0, 25.0f0, 2.0f0))
 
-        @test voxeldata.grid[ix_thin, iy_mid, iz_thin]
-        @test voxeldata.grid[ix_thick, iy_mid, iz_thick]
+    @test voxeldata.grid[ix_thin, iy_mid, iz_thin]
+    @test voxeldata.grid[ix_thick, iy_mid, iz_thick]
 
-        wt_thin  = FD.wallthickness(voxeldata, ix_thin,  iy_mid, iz_thin)
-        wt_thick = FD.wallthickness(voxeldata, ix_thick, iy_mid, iz_thick)
-        @info "fullres=$fullres | voxel wt_thin = $wt_thin (~2.0), wt_thick = $wt_thick (~4.0)"
+    wt_thin  = FD.wallthickness(voxeldata, ix_thin,  iy_mid, iz_thin)
+    wt_thick = FD.wallthickness(voxeldata, ix_thick, iy_mid, iz_thick)
+    @info "voxel wt_thin = $wt_thin (~2.0), wt_thick = $wt_thick (~4.0)"
 
-        @test wt_thick > 1.5 * wt_thin
-        @test isapprox(wt_thin,  2.0; rtol = 0.25)
-        @test isapprox(wt_thick, 4.0; rtol = 0.25)
+    @test wt_thick > 1.5 * wt_thin
+    @test isapprox(wt_thin,  2.0; rtol = 0.25)
+    @test isapprox(wt_thick, 4.0; rtol = 0.25)
 
-        # 3. Solve Eikonal fill time and check interior corner arrival times
-        fill_time = FD.solve_eikonal_fim_ka(voxeldata, gates)
-        actual_fill_time = fill_time[isfinite.(fill_time)]
-        @test length(actual_fill_time) == sum(voxeldata.grid)
+    # 3. Solve Eikonal fill time and check interior corner arrival times
+    fill_time = FD.solve_eikonal_fim_ka(voxeldata, gates)
+    actual_fill_time = fill_time[isfinite.(fill_time)]
+    @test length(actual_fill_time) == sum(voxeldata.grid)
 
-        c_thin  = world_to_voxel(voxeldata, (-23.0f0, 48.0f0, 1.0f0))
-        c_thick = world_to_voxel(voxeldata, ( 23.0f0, 48.0f0, 2.0f0))
+    c_thin  = world_to_voxel(voxeldata, (-23.0f0, 48.0f0, 1.0f0))
+    c_thick = world_to_voxel(voxeldata, ( 23.0f0, 48.0f0, 2.0f0))
 
-        t_vox_thin  = fill_time[c_thin...]
-        t_vox_thick = fill_time[c_thick...]
-        @info "fullres=$fullres | voxel t_thin = $t_vox_thin, t_thick = $t_vox_thick (ratio = $(t_vox_thin / t_vox_thick))"
+    t_vox_thin  = fill_time[c_thin...]
+    t_vox_thick = fill_time[c_thick...]
+    @info "voxel t_thin = $t_vox_thin, t_thick = $t_vox_thick (ratio = $(t_vox_thin / t_vox_thick))"
 
-        @test isfinite(t_vox_thin) && isfinite(t_vox_thick)
-        @test t_vox_thick < t_vox_thin
-        @test (t_vox_thin / t_vox_thick) > 2.5
+    @test isfinite(t_vox_thin) && isfinite(t_vox_thick)
+    @test t_vox_thick < t_vox_thin
+    @test (t_vox_thin / t_vox_thick) > 2.5
 
-        # 4. Project voxel fields onto surface mesh triangles
-        meshproj = FD.project_voxel_to_mesh_triangles(
-            meshdata,
-            voxeldata,
-            fill_time;
-        )
+    # 4. Project voxel fields onto surface mesh triangles
+    meshproj = FD.project_voxel_to_mesh_triangles(
+        meshdata,
+        voxeldata,
+        fill_time;
+    )
 
-        @test length(meshproj.centroids) == n_faces
-        @test length(meshproj.normals) == n_faces
-        @test all(isfinite, meshproj.fill_time)
+    @test length(meshproj.centroids) == n_faces
+    @test length(meshproj.normals) == n_faces
+    @test all(isfinite, meshproj.fill_time)
 
-        # Query triangles on the bottom face (z = 0) near the symmetric far corners
-        tri_corner_thin  = nearest_tri(meshproj.centroids, FD.SVector{3, Float32}(-23.5f0, 48.5f0, 0.0f0))
-        tri_corner_thick = nearest_tri(meshproj.centroids, FD.SVector{3, Float32}( 23.5f0, 48.5f0, 0.0f0))
+    # Query triangles on the bottom face (z = 0) near the symmetric far corners
+    tri_corner_thin  = nearest_tri(meshproj.centroids, FD.SVector{3, Float32}(-23.5f0, 48.5f0, 0.0f0))
+    tri_corner_thick = nearest_tri(meshproj.centroids, FD.SVector{3, Float32}( 23.5f0, 48.5f0, 0.0f0))
 
-        t_tri_thin  = meshproj.fill_time[tri_corner_thin]
-        t_tri_thick = meshproj.fill_time[tri_corner_thick]
-        h_tri_thin  = meshproj.thickness[tri_corner_thin]
-        h_tri_thick = meshproj.thickness[tri_corner_thick]
-        @info "fullres=$fullres | tri t_thin = $t_tri_thin, t_thick = $t_tri_thick (ratio = $(t_tri_thin / t_tri_thick))"
+    t_tri_thin  = meshproj.fill_time[tri_corner_thin]
+    t_tri_thick = meshproj.fill_time[tri_corner_thick]
+    h_tri_thin  = meshproj.thickness[tri_corner_thin]
+    h_tri_thick = meshproj.thickness[tri_corner_thick]
+    @info "tri t_thin = $t_tri_thin, t_thick = $t_tri_thick (ratio = $(t_tri_thin / t_tri_thick))"
 
-        @test isfinite(t_tri_thin) && isfinite(t_tri_thick)
-        @test t_tri_thick < t_tri_thin
-        @test (t_tri_thin / t_tri_thick) > 2.5
-        @test h_tri_thick > 1.5 * h_tri_thin
+    @test isfinite(t_tri_thin) && isfinite(t_tri_thick)
+    @test t_tri_thick < t_tri_thin
+    @test (t_tri_thin / t_tri_thick) > 2.5
+    @test h_tri_thick > 1.5 * h_tri_thin
 
-        # Flow vectors on the bottom plate should lie in the XY plane (|u_z| ≈ 0)
-        u_thin  = meshproj.flow_dir[tri_corner_thin]
-        u_thick = meshproj.flow_dir[tri_corner_thick]
-        @test isapprox(FD.norm(u_thin),  1.0f0; atol = 1f-4)
-        @test isapprox(FD.norm(u_thick), 1.0f0; atol = 1f-4)
-        @test abs(u_thin[3])  < 1f-3
-        @test abs(u_thick[3]) < 1f-3
+    # Flow vectors on the bottom plate should lie in the XY plane (|u_z| ≈ 0)
+    u_thin  = meshproj.flow_dir[tri_corner_thin]
+    u_thick = meshproj.flow_dir[tri_corner_thick]
+    @test isapprox(FD.norm(u_thin),  1.0f0; atol = 1f-4)
+    @test isapprox(FD.norm(u_thick), 1.0f0; atol = 1f-4)
+    @test abs(u_thin[3])  < 1f-3
+    @test abs(u_thick[3]) < 1f-3
 
-        # 5. Compute N-layer through-thickness 5-component FOT and verify invariants
-        n_layers = 10
-        layered_fot = FD.compute_triangle_layered_fot(meshproj; n_layers = n_layers)
+    # 5. Compute N-layer through-thickness 5-component FOT and verify invariants
+    n_layers = 10
+    layered_fot = FD.compute_triangle_layered_fot(meshproj; n_layers = n_layers)
 
-        @test size(layered_fot.layers) == (n_layers, n_faces)
-        @test length(layered_fot.shell_avg) == n_faces
+    @test size(layered_fot.layers) == (n_layers, n_faces)
+    @test length(layered_fot.shell_avg) == n_faces
 
-        for idx in (tri_corner_thin, tri_corner_thick)
-            # a11_avg = layered_fot.shell_avg.a11[idx]
-            # a22_avg = layered_fot.shell_avg.a22[idx]
-            # a33_avg = FD.FD.get_a33(a11_avg, a22_avg)
-            fot_avg = layered_fot.shell_avg[idx]
-            a11_avg, a22_avg, a33_avg = FD.get_a11(fot_avg), FD.get_a22(fot_avg), FD.get_a33(fot_avg)
-            @test isapprox(a11_avg + a22_avg + a33_avg, 1.0f0; atol = 1f-5)
-            @test a33_avg < 0.12f0
+    for idx in (tri_corner_thin, tri_corner_thick)
+        fot_avg = layered_fot.shell_avg[idx]
+        a11_avg, a22_avg, a33_avg = FD.get_a11(fot_avg), FD.get_a22(fot_avg), FD.get_a33(fot_avg)
+        @test isapprox(a11_avg + a22_avg + a33_avg, 1.0f0; atol = 1f-5)
+        @test a33_avg < 0.12f0
 
-            e1 = meshproj.flow_dir[idx]
-          
-            A_skin = layered_fot.layers[end, idx]
-            A_skin_11, A_skin_22, A_skin_12 = FD.get_a11(A_skin), FD.get_a22(A_skin), FD.get_a12(A_skin)
-            a_flow_skin = A_skin_11 * e1[1]^2 + A_skin_22 * e1[2]^2 + 2.0f0 * A_skin_12 * e1[1] * e1[2]
-            @test a_flow_skin > 0.75f0
-        end
+        e1 = meshproj.flow_dir[idx]
+
+        A_skin = layered_fot.layers[end, idx]
+        A_skin_11, A_skin_22, A_skin_12 = FD.get_a11(A_skin), FD.get_a22(A_skin), FD.get_a12(A_skin)
+        a_flow_skin = A_skin_11 * e1[1]^2 + A_skin_22 * e1[2]^2 + 2.0f0 * A_skin_12 * e1[1] * e1[2]
+        @test a_flow_skin > 0.75f0
     end
 end
 
@@ -684,7 +667,7 @@ end
     # 1. Two-gate plate: opposing fronts should create a weld line in the center, not at gates
     plate_mesh = FD.normal_mesh(GeometryBasics.Rect3f(Vec3f(0, 0, 0), Vec3f(40, 10, 2)))
     plate_md   = FD.MeshData(plate_mesh)
-    plate_vd   = FD.VoxelData(plate_md; fullres = true, res = 40)
+    plate_vd   = FD.VoxelData(plate_md; res = 40)
 
     gates_2 = [
         FD.ValveGate(position = FD.Point3f(2.0f0, 5.0f0, 1.0f0),  radius = 1.0f0),
@@ -767,7 +750,7 @@ end
     # 2. CAD part with ribs: compare 2.5D thickness distributions against 3D VoxelData projection
     step_fn = joinpath(pkgdir(FD), "assets", "plate_with_ribs_2.step")
     step_md = FD.load_step_mesh_as_surface(step_fn; target_element_size = 2.0, min_curvature_size = 1.0)
-    step_vd = FD.VoxelData(step_md; fullres = true, res = 100)
+    step_vd = FD.VoxelData(step_md; res = 100)
     step_gt = [FD.ValveGate(position = FD.first_triangle_centroid(step_md), radius = 1.0f0)]
     step_ft = FD.solve_eikonal_fim_ka(step_vd, step_gt)
     step_st = FD.project_voxel_to_mesh_triangles(step_md, step_vd, step_ft)

@@ -10,7 +10,7 @@ if RUN_BENCHMARKS
 
         # Warmup pass (compiles all kernels and functions before timing)
         md_warm = FD.load_step_mesh_as_surface(fn)
-        vd_warm = FD.VoxelData(md_warm; fullres = false)
+        vd_warm = FD.VoxelData(md_warm)
         ft_warm = FD.solve_eikonal_fim_ka(vd_warm, gates)
         mp_warm = FD.project_voxel_to_mesh_triangles(md_warm, vd_warm, ft_warm)
         FD.compute_triangle_layered_fot(mp_warm)
@@ -34,7 +34,6 @@ if RUN_BENCHMARKS
 
         meshdata, t_cad, b_cad = bench_stage(() -> FD.load_step_mesh_as_surface(fn), 2)
         n_tris = length(meshdata.mesh.faces)
-        fullres = false
         for r in (100, 200, 300)
             voxeldata, t_vox, b_vox = bench_stage(() -> FD.VoxelData(meshdata; res = r), 3)
             n_active = sum(voxeldata.grid)
@@ -52,7 +51,7 @@ if RUN_BENCHMARKS
             mvox_per_sec = (n_active / 1e6) / t_solve
 
             @info """
-            === Benchmark Summary (fullres = $fullres | threads = $(Threads.nthreads())) ===
+            === Benchmark Summary (threads = $(Threads.nthreads())) ===
             Mesh triangles      : $n_tris
             Voxel grid / active : $grid_dims / $n_active voxels
             1. CAD Import/Mesh  : $(round(t_cad * 1000; digits = 2)) ms  ($(round(b_cad / 1024^2; digits = 2)) MiB)
