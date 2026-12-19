@@ -394,6 +394,7 @@ struct SurfaceFlowData{T<:AbstractFloat}
     char_dx::T
     thickness_method::Symbol
     coupling_mode::Symbol
+    heat_cache::Base.RefValue{Any}
 end
 
 

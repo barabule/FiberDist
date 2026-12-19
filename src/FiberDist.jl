@@ -29,6 +29,7 @@ include("voxelize.jl") #stage II voxelization - in/out, local thickness -> Voxel
 
 include("solve_eikonal_parallel.jl") # stage III - parallel voxel eikonal
 include("solve_fim.jl") # stage III (alt) - 2.5D coupled dual-skin surface FIM
+include("solve_heat.jl") # stage III (alt) - 2.5D coupled dual-skin heat method
 
 include("tangent_projection.jl") # stage IV project to surface mesh per triangle and compute 2.5d local FOT per half thickness layer
 

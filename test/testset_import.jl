@@ -933,4 +933,17 @@ end
     @test state.surface_data[].thickness_method === :tiled_edt
     @test state.surface_data[].coupling_mode === :through_thickness
     @test all(isfinite, state.stats[].fill_time)
+
+    # 4. Heat Method solver (Geodesics in Heat) on stepped plate + GUI toggle
+    T_heat = FD.solve_eikonal_surface_heat(stepped_md, sdata, gates)
+    @test length(T_heat) == length(stepped_md.mesh.position)
+    @test all(isfinite, T_heat)
+    @test minimum(T_heat) == 0.0f0
+    st_heat = FD.compute_surface_flow_stats(stepped_md, sdata, T_heat)
+    @test st_heat.fill_time[tri_thick] < st_heat.fill_time[tri_thin]
+
+    state.surface_use_heat[] = true
+    @test state.surface_data[].heat_cache[] !== nothing
+    @test length(state.stats[].fill_time) == length(state.meshdata[].mesh.faces)
+    @test all(isfinite, state.stats[].fill_time)
 end

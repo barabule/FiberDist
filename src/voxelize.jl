@@ -1520,7 +1520,7 @@ function SurfaceFlowData(
     n_tris = length(centroids)
     if n_tris == 0
         return SurfaceFlowData{Float32}(
-            Float32[], Int32[], centroids, normals, char_dx, thickness_method, coupling_mode
+            Float32[], Int32[], centroids, normals, char_dx, thickness_method, coupling_mode, Ref{Any}(nothing)
         )
     end
 
@@ -1557,6 +1557,7 @@ function SurfaceFlowData(
         char_dx,
         thickness_method,
         coupling_mode,
+        Ref{Any}(nothing),
     )
 end
 

@@ -23,6 +23,7 @@ Base.@kwdef mutable struct AppState
     solver_mode::Observable{Symbol} = Observable(:voxel_3d) # Active solver (:voxel_3d, :surface_2_5d)
     surface_thickness_method::Observable{Symbol} = Observable(:shrinking_ball) # (:shrinking_ball, :tiled_edt)
     surface_coupling_mode::Observable{Symbol} = Observable(:instant) # (:instant, :through_thickness)
+    surface_use_heat::Observable{Bool} = Observable(false) # Use Heat Method instead of FIM in 2.5D mode
     res::Observable{Int}                                    # Max axis voxels
     max_voxel_res::Int = 5_000                              # Upper limit of voxel resolution
     voxel_confirmed::Observable{Bool}                       # Solver confirmation flag
@@ -333,7 +334,8 @@ function run_flow_solver(
     md::MeshData,
     vd,
     surface_data,
-    gts::AbstractVector{ValveGate},
+    gts::AbstractVector{ValveGate};
+    use_heat::Bool = false,
 )
     if mode === :voxel_3d
         vd === nothing && error("VoxelData is required for :voxel_3d solver mode")
@@ -341,7 +343,9 @@ function run_flow_solver(
         return project_voxel_to_mesh_triangles(md, vd, sol)
     elseif mode === :surface_2_5d
         sdata = surface_data === nothing ? SurfaceFlowData(md) : surface_data
-        sol = solve_eikonal_surface_fim(md, sdata, gts)
+        sol = use_heat ?
+            solve_eikonal_surface_heat(md, sdata, gts) :
+            solve_eikonal_surface_fim(md, sdata, gts)
         return compute_surface_flow_stats(md, sdata, sol)
     else
         error("Solver mode :$mode is not yet implemented")
@@ -452,6 +456,7 @@ function init_app_state()::AppState
     solver_mode = Observable(:voxel_3d)
     surface_thickness_method = Observable(:shrinking_ball)
     surface_coupling_mode = Observable(:instant)
+    surface_use_heat = Observable(false)
     res = Observable(100)
     voxel_confirmed = Observable(true)
 
@@ -480,7 +485,10 @@ function init_app_state()::AppState
 
     
     last_stats = Ref{Any}(
-        run_flow_solver(solver_mode[], meshdata[], voxeldata[], surface_data[], solver_gates[])
+        run_flow_solver(
+            solver_mode[], meshdata[], voxeldata[], surface_data[], solver_gates[];
+            use_heat = surface_use_heat[],
+        )
     )
 
 
@@ -492,12 +500,21 @@ function init_app_state()::AppState
     fot_probe_pos = Observable(init_probe_pos)
 
     status_label_text = Observable("Ready")
-    stats = map!(Observable{Any}(), solver_mode, meshdata, voxeldata, surface_data, solver_gates, voxel_confirmed) do mode, md, vd, sdata, gts, confirmed
+    stats = map!(
+        Observable{Any}(),
+        solver_mode,
+        meshdata,
+        voxeldata,
+        surface_data,
+        solver_gates,
+        voxel_confirmed,
+        surface_use_heat,
+    ) do mode, md, vd, sdata, gts, confirmed, use_heat
         confirmed || return last_stats[]
         t0 = time()
         # set_status!(state, "Solving ..."; flush = true)
         status_label_text[] = "Solving ..."
-        res_stats = run_flow_solver(mode, md, vd, sdata, gts)
+        res_stats = run_flow_solver(mode, md, vd, sdata, gts; use_heat = use_heat)
         last_stats[] = res_stats
         dt_ms = round(Int, (time() - t0) * 1000)
         status_label_text[] = "Solved flow & projected stats in $(dt_ms) ms"
@@ -596,6 +613,7 @@ function init_app_state()::AppState
         solver_mode              = solver_mode,
         surface_thickness_method = surface_thickness_method,
         surface_coupling_mode    = surface_coupling_mode,
+        surface_use_heat         = surface_use_heat,
         res                      = res,
         voxel_confirmed    = voxel_confirmed,
         voxeldata          = voxeldata,
@@ -1613,7 +1631,7 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
     sc = state.overlay_scene
     is_voxel   = @lift($(state.solver_mode) === :voxel_3d)
     is_surface = @lift($(state.solver_mode) === :surface_2_5d)
-    vox_panel_h = @lift($(is_voxel) ? 178 : 154)
+    vox_panel_h = @lift($(is_voxel) ? 178 : 182)
 
     vox_card_rect = lift(geom_card_rect, vox_panel_h) do g_rect, h
         Rect2f(g_rect.origin[1], g_rect.origin[2] - h - 12, left_panel_w, h)
@@ -1759,7 +1777,7 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
     )
 
     # --- 2.5D Surface FIM Controls (GridLayout + Menus, matching Material/Save panels) ---
-    offscreen_surface_bbox = BBox(-2000.0, -2000.0 + (left_panel_w - 24), -2000.0, -1930.0)
+    offscreen_surface_bbox = BBox(-2000.0, -2000.0 + (left_panel_w - 24), -2000.0, -1902.0)
     gl_surface = GridLayout(
         bbox = @lift($(is_surface) ? BBox(
             $vox_card_rect.origin[1] + 12,
@@ -1808,6 +1826,23 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
         tellwidth = false,
         tellheight = false,
     )
+
+    Label(gl_surface[3, 1], "Heat Method:"; fontsize = 11, color = :gray20, halign = :left, tellwidth = true)
+    tgl_heat = Toggle(
+        gl_surface[3, 2];
+        active = state.surface_use_heat[],
+        halign = :left,
+        tellwidth = false,
+        tellheight = false,
+    )
+    set_overdraw_recursive!(tgl_heat.blockscene)
+
+    on(tgl_heat.active) do act
+        state.surface_use_heat[] != act && (state.surface_use_heat[] = act)
+    end
+    on(state.surface_use_heat) do act
+        tgl_heat.active[] != act && (tgl_heat.active[] = act)
+    end
 
     colsize!(gl_surface, 1, Auto())
     colsize!(gl_surface, 2, Relative(0.68))
