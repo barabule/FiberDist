@@ -23,7 +23,7 @@ Base.@kwdef mutable struct AppState
     solver_mode::Observable{Symbol} = Observable(:voxel_3d) # Active solver (:voxel_3d, :surface_2_5d)
     surface_thickness_method::Observable{Symbol} = Observable(:shrinking_ball) # (:shrinking_ball, :tiled_edt)
     surface_coupling_mode::Observable{Symbol} = Observable(:instant) # (:instant, :through_thickness)
-    surface_use_heat::Observable{Bool} = Observable(false) # Use Heat Method instead of FIM in 2.5D mode
+    surface_use_heat::Observable{Bool} = Observable(true) # Use Heat Method in 2.5D mode
     res::Observable{Int}                                    # Max axis voxels
     max_voxel_res::Int = 5_000                              # Upper limit of voxel resolution
     voxel_confirmed::Observable{Bool}                       # Solver confirmation flag
@@ -456,7 +456,7 @@ function init_app_state()::AppState
     solver_mode = Observable(:voxel_3d)
     surface_thickness_method = Observable(:shrinking_ball)
     surface_coupling_mode = Observable(:instant)
-    surface_use_heat = Observable(false)
+    surface_use_heat = Observable(true)
     res = Observable(100)
     voxel_confirmed = Observable(true)
 
@@ -1631,7 +1631,7 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
     sc = state.overlay_scene
     is_voxel   = @lift($(state.solver_mode) === :voxel_3d)
     is_surface = @lift($(state.solver_mode) === :surface_2_5d)
-    vox_panel_h = @lift($(is_voxel) ? 178 : 182)
+    vox_panel_h = @lift($(is_voxel) ? 178 : 104)
 
     vox_card_rect = lift(geom_card_rect, vox_panel_h) do g_rect, h
         Rect2f(g_rect.origin[1], g_rect.origin[2] - h - 12, left_panel_w, h)
@@ -1776,100 +1776,13 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
         fontsize = 10, color = :gray25, align = (:left, :center), overdraw = true, visible = is_voxel,
     )
 
-    # --- 2.5D Surface FIM Controls (GridLayout + Menus, matching Material/Save panels) ---
-    offscreen_surface_bbox = BBox(-2000.0, -2000.0 + (left_panel_w - 24), -2000.0, -1902.0)
-    gl_surface = GridLayout(
-        bbox = @lift($(is_surface) ? BBox(
-            $vox_card_rect.origin[1] + 12,
-            $vox_card_rect.origin[1] + left_panel_w - 12,
-            $vox_card_rect.origin[2] + 46,
-            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 34
-        ) : offscreen_surface_bbox),
-        rowgap = 8,
-        colgap = 8,
-        alignmode = Inside(),
+    # --- 2.5D Surface Controls (Heat Method + Shrinking Ball + Instant Coupling) ---
+    text!(
+        sc,
+        @lift(Point2f($vox_card_rect.origin[1] + 12, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 48));
+        text = "Heat Method · Shrinking Ball", fontsize = 11, color = :gray35,
+        align = (:left, :center), overdraw = true, visible = is_surface,
     )
-    gl_surface.parent = state.fig
-
-    thk_options = [
-        ("Shrinking Ball", :shrinking_ball),
-        ("Tiled EDT",      :tiled_edt),
-    ]
-    thk_default = state.surface_thickness_method[] === :tiled_edt ? "Tiled EDT" : "Shrinking Ball"
-
-    Label(gl_surface[1, 1], "Thickness:"; fontsize = 11, color = :gray20, halign = :left, tellwidth = true)
-    menu_thickness = Menu(
-        gl_surface[1, 2];
-        options = thk_options,
-        default = thk_default,
-        direction = :down,
-        fontsize = 11,
-        textpadding = (6, 6, 4, 4),
-        tellwidth = false,
-        tellheight = false,
-    )
-
-    cpl_options = [
-        ("Instant (Δt=0)", :instant),
-        ("Through-Wall",   :through_thickness),
-    ]
-    cpl_default = state.surface_coupling_mode[] === :through_thickness ? "Through-Wall" : "Instant (Δt=0)"
-
-    Label(gl_surface[2, 1], "Coupling:"; fontsize = 11, color = :gray20, halign = :left, tellwidth = true)
-    menu_coupling = Menu(
-        gl_surface[2, 2];
-        options = cpl_options,
-        default = cpl_default,
-        direction = :down,
-        fontsize = 11,
-        textpadding = (6, 6, 4, 4),
-        tellwidth = false,
-        tellheight = false,
-    )
-
-    Label(gl_surface[3, 1], "Heat Method:"; fontsize = 11, color = :gray20, halign = :left, tellwidth = true)
-    tgl_heat = Toggle(
-        gl_surface[3, 2];
-        active = state.surface_use_heat[],
-        halign = :left,
-        tellwidth = false,
-        tellheight = false,
-    )
-    set_overdraw_recursive!(tgl_heat.blockscene)
-
-    on(tgl_heat.active) do act
-        state.surface_use_heat[] != act && (state.surface_use_heat[] = act)
-    end
-    on(state.surface_use_heat) do act
-        tgl_heat.active[] != act && (tgl_heat.active[] = act)
-    end
-
-    colsize!(gl_surface, 1, Auto())
-    colsize!(gl_surface, 2, Relative(0.68))
-
-    for elem in contents(gl_surface)
-        elem isa Label && set_overdraw_recursive!(elem.blockscene)
-    end
-    for m in (menu_thickness, menu_coupling)
-        set_overdraw_recursive!(m.blockscene)
-        on(m.is_open) do _
-            set_overdraw_recursive!(m.blockscene)
-        end
-    end
-
-    on(menu_thickness.selection) do sel
-        sel !== nothing && state.surface_thickness_method[] !== sel && (state.surface_thickness_method[] = sel)
-    end
-    on(state.surface_thickness_method) do m
-        menu_thickness.selection[] !== m && (menu_thickness.selection[] = m)
-    end
-
-    on(menu_coupling.selection) do sel
-        sel !== nothing && state.surface_coupling_mode[] !== sel && (state.surface_coupling_mode[] = sel)
-    end
-    on(state.surface_coupling_mode) do m
-        menu_coupling.selection[] !== m && (menu_coupling.selection[] = m)
-    end
 
     for blk in voxel_blocks
         set_block_visible!(blk, is_voxel[])
