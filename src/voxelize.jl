@@ -852,17 +852,6 @@ function find_nearest_interior_voxel(pos, voxeldata::VoxelData{T}) where T
 end
 
 
-# # Physical wall thickness h at voxel (i, j, k):
-# @inline get_thickness(thick_r_sq::Array{UInt16, 3}, i, j, k, dx::T) where {T<:AbstractFloat} =
-#     T(2) * sqrt(T(thick_r_sq[i, j, k])) * dx
-
-# # Bonus: Eikonal Hele-Shaw speed F = h² needs NO sqrt() at all!
-# # Since h = 2 * sqrt(r_sq) * dx,  h² = 4 * r_sq * dx²
-# @inline get_hele_shaw_speed(thick_r_sq::Array{UInt16, 3}, i, j, k, dx::T) where {T<:AbstractFloat} =
-#     T(4) * T(thick_r_sq[i, j, k]) * (dx * dx)
-
-
-
 
 """
     find_closest_interior_voxel(ray, meshdata, voxeldata; max_march_dist=nothing)
@@ -974,9 +963,6 @@ function find_closest_interior_voxel(
         (; voxel_idx = best_idx, hit_point = p_hit, hit_found = true) :
         nothing
 end
-
-
-
 
 
 # Helper to extract world coordinates of all `true` voxels in any BitArray{3} mask
@@ -1261,164 +1247,6 @@ function _compute_thickness_shrinking_ball(
     return thickness, contact_pts, contact_tris
 end
 
-#= (disabled; using Shrinking Ball only for 2.5D)
-function _compute_thickness_tiled_edt(
-    md::MeshData,
-    centroids::Vector{SVector{3, T}},
-    normals::Vector{SVector{3, T}},
-    char_dx::T;
-    tile_dx::Union{Nothing, Real} = nothing,
-    tile_core_vox::Int = 32,
-    halo_vox::Int = 12,
-) where {T<:AbstractFloat}
-    n_tris = length(centroids)
-    bvh = md.tlas
-
-    bbox = GeometryBasics.Rect3(md.mesh)
-    min_b, max_b = extrema(bbox)
-    span = max_b - min_b
-    max_span = T(maximum(span))
-    @assert max_span > zero(T) "Degenerate mesh bounding box with zero span."
-
-    dx = tile_dx === nothing ?
-        clamp(T(0.25) * char_dx, max_span / T(600), max_span / T(40)) :
-        T(tile_dx)
-    dx = max(dx, T(1e-4))
-
-    core_len = T(tile_core_vox) * dx
-    ntx = max(1, ceil(Int, span[1] / core_len))
-    nty = max(1, ceil(Int, span[2] / core_len))
-    ntz = max(1, ceil(Int, span[3] / core_len))
-
-    # Bin triangles into their unique core tile
-    tile_bins = Dict{NTuple{3, Int}, Vector{Int}}()
-    @inbounds for i in 1:n_tris
-        c = centroids[i]
-        tx = clamp(floor(Int, (c[1] - min_b[1]) / core_len) + 1, 1, ntx)
-        ty = clamp(floor(Int, (c[2] - min_b[2]) / core_len) + 1, 1, nty)
-        tz = clamp(floor(Int, (c[3] - min_b[3]) / core_len) + 1, 1, ntz)
-        key = (tx, ty, tz)
-        vec = get!(Vector{Int}, tile_bins, key)
-        push!(vec, i)
-    end
-
-    thickness = fill(zero(T), n_tris)
-    z_global_start = T(min_b[3]) - dx
-    ray_dir = SVector{3, T}(zero(T), zero(T), one(T))
-    eps_step = dx * T(1e-3)
-    dedup_tol = dx * T(1e-2)
-    ray_offsets = (
-        (dx * T(0.137), dx * T(0.271)),
-        (dx * T(-0.293), dx * T(0.119)),
-        (dx * T(0.156), dx * T(-0.341)),
-    )
-
-    for ((tx, ty, tz), tri_inds) in tile_bins
-        core_x0 = T(min_b[1]) + T(tx - 1) * core_len
-        core_y0 = T(min_b[2]) + T(ty - 1) * core_len
-        core_z0 = T(min_b[3]) + T(tz - 1) * core_len
-
-        ox = core_x0 - T(halo_vox) * dx
-        oy = core_y0 - T(halo_vox) * dx
-        oz = core_z0 - T(halo_vox) * dx
-
-        nx = tile_core_vox + 2 * halo_vox
-        ny = tile_core_vox + 2 * halo_vox
-        nz = tile_core_vox + 2 * halo_vox
-
-        dense_grid = zeros(Bool, nx, ny, nz)
-
-        Threads.@threads for j in 1:ny
-            hits       = T[]
-            clean_hits = T[]
-            votes      = zeros(UInt8, nz)
-            y_base     = oy + (T(j) - T(0.5)) * dx
-
-            for i in 1:nx
-                x_base = ox + (T(i) - T(0.5)) * dx
-                fill!(votes, UInt8(0))
-
-                for (rx, ry) in ray_offsets
-                    x = x_base + rx
-                    y = y_base + ry
-                    empty!(hits)
-
-                    curr_z = z_global_start
-                    while true
-                        ray = Raycore.Ray(o = Point3{T}(x, y, curr_z), d = ray_dir)
-                        hit_found, _, distance, _, _ = Raycore.closest_hit(bvh, ray)
-                        hit_found || break
-
-                        z_hit = curr_z + T(distance)
-                        push!(hits, z_hit)
-                        curr_z = z_hit + eps_step
-                    end
-
-                    if length(hits) >= 2
-                        sort!(hits)
-                        empty!(clean_hits)
-                        push!(clean_hits, hits[1])
-                        for h_idx in 2:length(hits)
-                            if (hits[h_idx] - clean_hits[end]) > dedup_tol
-                                push!(clean_hits, hits[h_idx])
-                            end
-                        end
-
-                        n_clean = length(clean_hits)
-                        for m in 1:2:(n_clean - 1)
-                            k_min = clamp(ceil(Int,  (clean_hits[m]     - oz) / dx + T(0.5)), 2, nz - 1)
-                            k_max = clamp(floor(Int, (clean_hits[m + 1] - oz) / dx + T(0.5)), 2, nz - 1)
-                            @inbounds for k in k_min:k_max
-                                votes[k] += UInt8(1)
-                            end
-                        end
-                    end
-                end
-
-                @inbounds for k in 2:(nz - 1)
-                    if votes[k] >= UInt8(2)
-                        dense_grid[i, j, k] = true
-                    end
-                end
-            end
-        end
-
-        tile_grid = BitArray(dense_grid)
-        thick_r_sq = compute_squared_thickness_u16(tile_grid)
-
-        @inbounds for idx in tri_inds
-            p_in = centroids[idx] - T(0.5) * dx * normals[idx]
-            ic = clamp(round(Int, (p_in[1] - ox) / dx + T(0.5)), 1, nx)
-            jc = clamp(round(Int, (p_in[2] - oy) / dx + T(0.5)), 1, ny)
-            kc = clamp(round(Int, (p_in[3] - oz) / dx + T(0.5)), 1, nz)
-
-            rsq = tile_grid[ic, jc, kc] ? T(thick_r_sq[ic, jc, kc]) : zero(T)
-            if rsq <= zero(T)
-                best_d2 = T(Inf)
-                for r in 1:3
-                    for kk in max(1, kc - r):min(nz, kc + r),
-                        jj in max(1, jc - r):min(ny, jc + r),
-                        ii in max(1, ic - r):min(nx, ic + r)
-                        tile_grid[ii, jj, kk] || continue
-                        d2 = T((ii - ic)^2 + (jj - jc)^2 + (kk - kc)^2)
-                        if d2 < best_d2
-                            best_d2 = d2
-                            rsq = T(thick_r_sq[ii, jj, kk])
-                        end
-                    end
-                    rsq > zero(T) && break
-                end
-            end
-
-            if rsq > zero(T)
-                thickness[idx] = T(2) * sqrt(rsq) * dx
-            end
-        end
-    end
-
-    return thickness
-end
-=#
 
 function _build_partner_links(
     centroids::Vector{SVector{3, T}},
@@ -1539,19 +1367,7 @@ function SurfaceFlowData(
         contact_tris = contact_tris,
         min_opposing_dot = Float32(min_opposing_dot),
     )
-    #= (disabled; using :shrinking_ball only)
-    else
-        thickness = _compute_thickness_tiled_edt(
-            md, centroids, normals, char_dx;
-            tile_dx = tile_dx,
-        )
-        _fill_missing_thickness!(thickness, md.adj, char_dx)
-        partner_idx = _build_partner_links(
-            centroids, normals, thickness, tri_tree, char_dx;
-            min_opposing_dot = Float32(min_opposing_dot),
-        )
-    end
-    =#
+    
 
     return SurfaceFlowData{Float32}(
         thickness,

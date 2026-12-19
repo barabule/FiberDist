@@ -368,241 +368,241 @@ function _write_xml_dataset(
     println(io, "  </Dataset>")
 end
 
-"""
-    export_surface_moldflow(
-        filepath::AbstractString,
-        src;
-        mirror_half_thickness::Bool = true,
-        moldflow_voigt_order::Bool = true,
-        include_shell_avg::Bool = true,
-        fot_location::Symbol = :elemental,
-    ) -> Tuple{String, String}
+# """
+#     export_surface_moldflow(
+#         filepath::AbstractString,
+#         src;
+#         mirror_half_thickness::Bool = true,
+#         moldflow_voigt_order::Bool = true,
+#         include_shell_avg::Bool = true,
+#         fot_location::Symbol = :elemental,
+#     ) -> Tuple{String, String}
 
-Exports surface mesh geometry, part thickness, and valve gate locations to an Autodesk
-Moldflow ASCII `.udm` file, and exports fill time, flow direction, defect masks, and
-through-thickness Fiber Orientation Tensors (FOT) to a companion Moldflow results `.xml`
-file.
+# Exports surface mesh geometry, part thickness, and valve gate locations to an Autodesk
+# Moldflow ASCII `.udm` file, and exports fill time, flow direction, defect masks, and
+# through-thickness Fiber Orientation Tensors (FOT) to a companion Moldflow results `.xml`
+# file.
 
-Returns `(udm_path, xml_path)`.
-"""
-function export_surface_moldflow(
-    filepath::AbstractString,
-    src;
-    mirror_half_thickness::Bool = true,
-    moldflow_voigt_order::Bool = true,
-    include_shell_avg::Bool = true,
-    fot_location::Symbol = :elemental,
-)::Tuple{String, String}
-    fot_location in (:elemental, :nodal) ||
-        throw(ArgumentError("fot_location must be :elemental or :nodal, got :$fot_location"))
+# Returns `(udm_path, xml_path)`.
+# """
+# function export_surface_moldflow(
+#     filepath::AbstractString,
+#     src;
+#     mirror_half_thickness::Bool = true,
+#     moldflow_voigt_order::Bool = true,
+#     include_shell_avg::Bool = true,
+#     fot_location::Symbol = :elemental,
+# )::Tuple{String, String}
+#     fot_location in (:elemental, :nodal) ||
+#         throw(ArgumentError("fot_location must be :elemental or :nodal, got :$fot_location"))
 
-    md    = _read_field(src.meshdata)
-    verts = GeometryBasics.coordinates(md.mesh)
-    faces = GeometryBasics.faces(md.mesh)
+#     md    = _read_field(src.meshdata)
+#     verts = GeometryBasics.coordinates(md.mesh)
+#     faces = GeometryBasics.faces(md.mesh)
 
-    n_verts = length(verts)
-    n_tris  = length(faces)
+#     n_verts = length(verts)
+#     n_tris  = length(faces)
 
-    ext = lowercase(splitext(filepath)[2])
-    base_path = (ext == ".udm" || ext == ".xml") ? splitext(filepath)[1] : String(filepath)
-    udm_path  = base_path * ".udm"
-    xml_path  = base_path * ".xml"
-    study_name = basename(base_path)
+#     ext = lowercase(splitext(filepath)[2])
+#     base_path = (ext == ".udm" || ext == ".xml") ? splitext(filepath)[1] : String(filepath)
+#     udm_path  = base_path * ".udm"
+#     xml_path  = base_path * ".xml"
+#     study_name = basename(base_path)
 
-    st = _has_field(src, :stats) ? _read_field(src.stats) : nothing
-    has_tri_thickness = st !== nothing && hasproperty(st, :thickness) && length(st.thickness) == n_tris
+#     st = _has_field(src, :stats) ? _read_field(src.stats) : nothing
+#     has_tri_thickness = st !== nothing && hasproperty(st, :thickness) && length(st.thickness) == n_tris
 
-    # -------------------------------------------------------------------------
-    # 1. Write Moldflow ASCII .udm (Nodes, Triangles, Thickness, Valve Gates)
-    # -------------------------------------------------------------------------
-    open(udm_path, "w") do io
-        println(io, "VERSION 2.0")
-        println(io, "UNITS MM")
-        println(io)
+#     # -------------------------------------------------------------------------
+#     # 1. Write Moldflow ASCII .udm (Nodes, Triangles, Thickness, Valve Gates)
+#     # -------------------------------------------------------------------------
+#     open(udm_path, "w") do io
+#         println(io, "VERSION 2.0")
+#         println(io, "UNITS MM")
+#         println(io)
 
-        # Nodes (1-based IDs)
-        println(io, "BEGIN NODE")
-        @inbounds for (i, p) in enumerate(verts)
-            @printf(io, "  %d  %.6e  %.6e  %.6e\n", i, Float32(p[1]), Float32(p[2]), Float32(p[3]))
-        end
-        println(io, "END NODE")
-        println(io)
+#         # Nodes (1-based IDs)
+#         println(io, "BEGIN NODE")
+#         @inbounds for (i, p) in enumerate(verts)
+#             @printf(io, "  %d  %.6e  %.6e  %.6e\n", i, Float32(p[1]), Float32(p[2]), Float32(p[3]))
+#         end
+#         println(io, "END NODE")
+#         println(io)
 
-        # Triangles (ElemID, PropertyID, N1, N2, N3)
-        # If per-triangle thickness is available, assign PropertyID = ElemID; otherwise PropertyID = 1
-        println(io, "BEGIN TRIANGLE")
-        @inbounds for (i, f) in enumerate(faces)
-            prop_id = has_tri_thickness ? i : 1
-            n1 = Int(GeometryBasics.value(f[1]))
-            n2 = Int(GeometryBasics.value(f[2]))
-            n3 = Int(GeometryBasics.value(f[3]))
-            @printf(io, "  %d  %d  %d  %d  %d\n", i, prop_id, n1, n2, n3)
-        end
-        println(io, "END TRIANGLE")
-        println(io)
+#         # Triangles (ElemID, PropertyID, N1, N2, N3)
+#         # If per-triangle thickness is available, assign PropertyID = ElemID; otherwise PropertyID = 1
+#         println(io, "BEGIN TRIANGLE")
+#         @inbounds for (i, f) in enumerate(faces)
+#             prop_id = has_tri_thickness ? i : 1
+#             n1 = Int(GeometryBasics.value(f[1]))
+#             n2 = Int(GeometryBasics.value(f[2]))
+#             n3 = Int(GeometryBasics.value(f[3]))
+#             @printf(io, "  %d  %d  %d  %d  %d\n", i, prop_id, n1, n2, n3)
+#         end
+#         println(io, "END TRIANGLE")
+#         println(io)
 
-        # Part Thickness Properties
-        println(io, "BEGIN PROPERTY")
-        if has_tri_thickness
-            @inbounds for i in 1:n_tris
-                h_val = max(Float32(st.thickness[i]), 1f-4)
-                @printf(io, "  %d  PART_SURFACE  %.6e\n", i, h_val)
-            end
-        else
-            println(io, "  1  PART_SURFACE  2.000000e+00")
-        end
-        println(io, "END PROPERTY")
-        println(io)
+#         # Part Thickness Properties
+#         println(io, "BEGIN PROPERTY")
+#         if has_tri_thickness
+#             @inbounds for i in 1:n_tris
+#                 h_val = max(Float32(st.thickness[i]), 1f-4)
+#                 @printf(io, "  %d  PART_SURFACE  %.6e\n", i, h_val)
+#             end
+#         else
+#             println(io, "  1  PART_SURFACE  2.000000e+00")
+#         end
+#         println(io, "END PROPERTY")
+#         println(io)
 
-        # Valve Gates / Injection Locations snapped to nearest mesh vertex
-        gates = if _has_field(src, :solver_gates)
-            _read_field(src.solver_gates)
-        elseif _has_field(src, :gates)
-            _read_field(src.gates)
-        else
-            nothing
-        end
+#         # Valve Gates / Injection Locations snapped to nearest mesh vertex
+#         gates = if _has_field(src, :solver_gates)
+#             _read_field(src.solver_gates)
+#         elseif _has_field(src, :gates)
+#             _read_field(src.gates)
+#         else
+#             nothing
+#         end
 
-        if gates !== nothing && !isempty(gates) && n_verts > 0
-            println(io, "BEGIN INJECTION_LOCATION")
-            for (g_idx, g) in enumerate(gates)
-                gp = g.position
-                best_v = 1
-                best_d2 = Inf32
-                @inbounds for v in 1:n_verts
-                    vp = verts[v]
-                    dx = Float32(vp[1]) - Float32(gp[1])
-                    dy = Float32(vp[2]) - Float32(gp[2])
-                    dz = Float32(vp[3]) - Float32(gp[3])
-                    d2 = dx * dx + dy * dy + dz * dz
-                    if d2 < best_d2
-                        best_d2 = d2
-                        best_v = v
-                    end
-                end
-                t_open = hasproperty(g, :open_time) ? Float32(g.open_time) : 0.0f0
-                @printf(io, "  %d  %d  VALVE_GATE  %.6e\n", g_idx, best_v, t_open)
-            end
-            println(io, "END INJECTION_LOCATION")
-            println(io)
-        end
-    end
+#         if gates !== nothing && !isempty(gates) && n_verts > 0
+#             println(io, "BEGIN INJECTION_LOCATION")
+#             for (g_idx, g) in enumerate(gates)
+#                 gp = g.position
+#                 best_v = 1
+#                 best_d2 = Inf32
+#                 @inbounds for v in 1:n_verts
+#                     vp = verts[v]
+#                     dx = Float32(vp[1]) - Float32(gp[1])
+#                     dy = Float32(vp[2]) - Float32(gp[2])
+#                     dz = Float32(vp[3]) - Float32(gp[3])
+#                     d2 = dx * dx + dy * dy + dz * dz
+#                     if d2 < best_d2
+#                         best_d2 = d2
+#                         best_v = v
+#                     end
+#                 end
+#                 t_open = hasproperty(g, :open_time) ? Float32(g.open_time) : 0.0f0
+#                 @printf(io, "  %d  %d  VALVE_GATE  %.6e\n", g_idx, best_v, t_open)
+#             end
+#             println(io, "END INJECTION_LOCATION")
+#             println(io)
+#         end
+#     end
 
-    # -------------------------------------------------------------------------
-    # 2. Write Moldflow Results .xml (Fill Time, Thickness, Defects, Layered FOT)
-    # -------------------------------------------------------------------------
-    open(xml_path, "w") do io
-        println(io, "<?xml version=\"1.0\" encoding=\"utf-8\"?>")
-        println(io, "<MoldflowResults version=\"1.0\">")
-        println(io, "  <Header>")
-        println(io, "    <StudyName>$(_xml_escape(study_name))</StudyName>")
-        println(io, "    <MeshFile>$(_xml_escape(basename(udm_path)))</MeshFile>")
-        println(io, "    <AnalysisType>Fill</AnalysisType>")
-        println(io, "    <LengthUnits>mm</LengthUnits>")
-        if _has_field(src, :polymer)
-            println(io, "    <Polymer>$(_xml_escape(String(_read_field(src.polymer))))</Polymer>")
-        end
-        if _has_field(src, :fiber)
-            println(io, "    <Fiber>$(_xml_escape(String(_read_field(src.fiber))))</Fiber>")
-        end
-        if _has_field(src, :fiber_wt_fraction)
-            @printf(io, "    <FiberWtFraction>%.6f</FiberWtFraction>\n", Float32(_read_field(src.fiber_wt_fraction)))
-        end
-        println(io, "  </Header>")
+#     # -------------------------------------------------------------------------
+#     # 2. Write Moldflow Results .xml (Fill Time, Thickness, Defects, Layered FOT)
+#     # -------------------------------------------------------------------------
+#     open(xml_path, "w") do io
+#         println(io, "<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+#         println(io, "<MoldflowResults version=\"1.0\">")
+#         println(io, "  <Header>")
+#         println(io, "    <StudyName>$(_xml_escape(study_name))</StudyName>")
+#         println(io, "    <MeshFile>$(_xml_escape(basename(udm_path)))</MeshFile>")
+#         println(io, "    <AnalysisType>Fill</AnalysisType>")
+#         println(io, "    <LengthUnits>mm</LengthUnits>")
+#         if _has_field(src, :polymer)
+#             println(io, "    <Polymer>$(_xml_escape(String(_read_field(src.polymer))))</Polymer>")
+#         end
+#         if _has_field(src, :fiber)
+#             println(io, "    <Fiber>$(_xml_escape(String(_read_field(src.fiber))))</Fiber>")
+#         end
+#         if _has_field(src, :fiber_wt_fraction)
+#             @printf(io, "    <FiberWtFraction>%.6f</FiberWtFraction>\n", Float32(_read_field(src.fiber_wt_fraction)))
+#         end
+#         println(io, "  </Header>")
 
-        # 2a. Nodal Fill Time (Dataset 1610)
-        if _has_field(src, :fill_time)
-            ft = _read_field(src.fill_time)
-            if length(ft) == n_verts
-                max_ft = maximum(x -> isfinite(x) ? Float32(x) : 0.0f0, ft; init = 0.0f0)
-                _write_xml_dataset(io, "1610", "Fill time", "Nodal", 1, n_verts; units = "s", indep_time = max_ft) do i
-                    val = isfinite(ft[i]) ? Float32(ft[i]) : 0.0f0
-                    @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, val)
-                end
-            end
-        end
+#         # 2a. Nodal Fill Time (Dataset 1610)
+#         if _has_field(src, :fill_time)
+#             ft = _read_field(src.fill_time)
+#             if length(ft) == n_verts
+#                 max_ft = maximum(x -> isfinite(x) ? Float32(x) : 0.0f0, ft; init = 0.0f0)
+#                 _write_xml_dataset(io, "1610", "Fill time", "Nodal", 1, n_verts; units = "s", indep_time = max_ft) do i
+#                     val = isfinite(ft[i]) ? Float32(ft[i]) : 0.0f0
+#                     @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, val)
+#                 end
+#             end
+#         end
 
-        # 2b. Elemental Fields from stats (Fill Time, Thickness, Flow Direction, Weld Lines, Air Traps)
-        if st !== nothing
-            if hasproperty(st, :fill_time) && length(st.fill_time) == n_tris
-                max_ft = maximum(x -> isfinite(x) ? Float32(x) : 0.0f0, st.fill_time; init = 0.0f0)
-                _write_xml_dataset(io, "1611", "Fill time (elemental)", "Elemental", 1, n_tris; units = "s", indep_time = max_ft) do i
-                    val = isfinite(st.fill_time[i]) ? Float32(st.fill_time[i]) : 0.0f0
-                    @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, val)
-                end
-            end
+#         # 2b. Elemental Fields from stats (Fill Time, Thickness, Flow Direction, Weld Lines, Air Traps)
+#         if st !== nothing
+#             if hasproperty(st, :fill_time) && length(st.fill_time) == n_tris
+#                 max_ft = maximum(x -> isfinite(x) ? Float32(x) : 0.0f0, st.fill_time; init = 0.0f0)
+#                 _write_xml_dataset(io, "1611", "Fill time (elemental)", "Elemental", 1, n_tris; units = "s", indep_time = max_ft) do i
+#                     val = isfinite(st.fill_time[i]) ? Float32(st.fill_time[i]) : 0.0f0
+#                     @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, val)
+#                 end
+#             end
 
-            if has_tri_thickness
-                _write_xml_dataset(io, "1600", "Part thickness", "Elemental", 1, n_tris; units = "mm") do i
-                    @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, Float32(st.thickness[i]))
-                end
-            end
+#             if has_tri_thickness
+#                 _write_xml_dataset(io, "1600", "Part thickness", "Elemental", 1, n_tris; units = "mm") do i
+#                     @printf(io, "      <Item id=\"%d\">%.6e</Item>\n", i, Float32(st.thickness[i]))
+#                 end
+#             end
 
-            if hasproperty(st, :flow_dir) && length(st.flow_dir) == n_tris
-                _write_xml_dataset(io, "1620", "Flow direction", "Elemental", 3, n_tris) do i
-                    v = st.flow_dir[i]
-                    @printf(io, "      <Item id=\"%d\">%.6e %.6e %.6e</Item>\n", i, Float32(v[1]), Float32(v[2]), Float32(v[3]))
-                end
-            end
+#             if hasproperty(st, :flow_dir) && length(st.flow_dir) == n_tris
+#                 _write_xml_dataset(io, "1620", "Flow direction", "Elemental", 3, n_tris) do i
+#                     v = st.flow_dir[i]
+#                     @printf(io, "      <Item id=\"%d\">%.6e %.6e %.6e</Item>\n", i, Float32(v[1]), Float32(v[2]), Float32(v[3]))
+#                 end
+#             end
 
-            if hasproperty(st, :masks)
-                for (mask_sym, ds_id, ds_name) in (
-                    (:weld_lines, "1650", "Weld lines"),
-                    (:air_traps,  "1660", "Air traps"),
-                )
-                    hasproperty(st.masks, mask_sym) || continue
-                    mask_bool = _to_face_mask(getproperty(st.masks, mask_sym), n_tris)
-                    _write_xml_dataset(io, ds_id, ds_name, "Elemental", 1, n_tris) do i
-                        println(io, "      <Item id=\"$i\">$(mask_bool[i] ? 1 : 0)</Item>")
-                    end
-                end
-            end
-        end
+#             if hasproperty(st, :masks)
+#                 for (mask_sym, ds_id, ds_name) in (
+#                     (:weld_lines, "1650", "Weld lines"),
+#                     (:air_traps,  "1660", "Air traps"),
+#                 )
+#                     hasproperty(st.masks, mask_sym) || continue
+#                     mask_bool = _to_face_mask(getproperty(st.masks, mask_sym), n_tris)
+#                     _write_xml_dataset(io, ds_id, ds_name, "Elemental", 1, n_tris) do i
+#                         println(io, "      <Item id=\"$i\">$(mask_bool[i] ? 1 : 0)</Item>")
+#                     end
+#                 end
+#             end
+#         end
 
-        # 2c. Fiber Orientation Tensor Datasets (Shell-Averaged + Layered)
-        use_elemental_fot = (fot_location == :elemental && _has_field(src, :tri_fot)) || !_has_field(src, :vertex_fot)
-        fot_field_sym = use_elemental_fot ? :tri_fot : :vertex_fot
-        fot_type_str  = use_elemental_fot ? "Elemental" : "Nodal"
-        expected_n    = use_elemental_fot ? n_tris : n_verts
+#         # 2c. Fiber Orientation Tensor Datasets (Shell-Averaged + Layered)
+#         use_elemental_fot = (fot_location == :elemental && _has_field(src, :tri_fot)) || !_has_field(src, :vertex_fot)
+#         fot_field_sym = use_elemental_fot ? :tri_fot : :vertex_fot
+#         fot_type_str  = use_elemental_fot ? "Elemental" : "Nodal"
+#         expected_n    = use_elemental_fot ? n_tris : n_verts
 
-        if _has_field(src, fot_field_sym)
-            lfot = _read_field(getproperty(src, fot_field_sym))
-            @assert nitems(lfot) == expected_n "$(fot_field_sym) item count ($(nitems(lfot))) != $expected_n"
+#         if _has_field(src, fot_field_sym)
+#             lfot = _read_field(getproperty(src, fot_field_sym))
+#             @assert nitems(lfot) == expected_n "$(fot_field_sym) item count ($(nitems(lfot))) != $expected_n"
 
-            if include_shell_avg
-                println(io, "  <Dataset id=\"4000\" name=\"Fiber orientation tensor (shell average)\" type=\"$fot_type_str\" components=\"6\" units=\"\">")
-                println(io, "    <Data>")
-                @inbounds for i in 1:expected_n
-                    println(io, "      <Item id=\"$i\">$(_format_fot6_line(lfot.shell_avg[i], moldflow_voigt_order))</Item>")
-                end
-                println(io, "    </Data>")
-                println(io, "  </Dataset>")
-            end
+#             if include_shell_avg
+#                 println(io, "  <Dataset id=\"4000\" name=\"Fiber orientation tensor (shell average)\" type=\"$fot_type_str\" components=\"6\" units=\"\">")
+#                 println(io, "    <Data>")
+#                 @inbounds for i in 1:expected_n
+#                     println(io, "      <Item id=\"$i\">$(_format_fot6_line(lfot.shell_avg[i], moldflow_voigt_order))</Item>")
+#                 end
+#                 println(io, "    </Data>")
+#                 println(io, "  </Dataset>")
+#             end
 
-            xi_coords, layer_map = _full_thickness_layers(lfot, mirror_half_thickness)
-            n_out_layers = length(layer_map)
+#             xi_coords, layer_map = _full_thickness_layers(lfot, mirror_half_thickness)
+#             n_out_layers = length(layer_map)
 
-            println(io, "  <Dataset id=\"4010\" name=\"Fiber orientation tensor\" type=\"$fot_type_str\" components=\"6\" layers=\"$n_out_layers\" units=\"\">")
-            println(io, "    <LayerInfo>")
-            for l in 1:n_out_layers
-                @printf(io, "      <Layer index=\"%d\" normalizedThickness=\"%.6f\"/>\n", l, xi_coords[l])
-            end
-            println(io, "    </LayerInfo>")
-            println(io, "    <Data>")
-            @inbounds for i in 1:expected_n
-                println(io, "      <Item id=\"$i\">")
-                for l in 1:n_out_layers
-                    a = lfot[layer_map[l], i]
-                    println(io, "        <Layer index=\"$l\">$(_format_fot6_line(a, moldflow_voigt_order))</Layer>")
-                end
-                println(io, "      </Item>")
-            end
-            println(io, "    </Data>")
-            println(io, "  </Dataset>")
-        end
+#             println(io, "  <Dataset id=\"4010\" name=\"Fiber orientation tensor\" type=\"$fot_type_str\" components=\"6\" layers=\"$n_out_layers\" units=\"\">")
+#             println(io, "    <LayerInfo>")
+#             for l in 1:n_out_layers
+#                 @printf(io, "      <Layer index=\"%d\" normalizedThickness=\"%.6f\"/>\n", l, xi_coords[l])
+#             end
+#             println(io, "    </LayerInfo>")
+#             println(io, "    <Data>")
+#             @inbounds for i in 1:expected_n
+#                 println(io, "      <Item id=\"$i\">")
+#                 for l in 1:n_out_layers
+#                     a = lfot[layer_map[l], i]
+#                     println(io, "        <Layer index=\"$l\">$(_format_fot6_line(a, moldflow_voigt_order))</Layer>")
+#                 end
+#                 println(io, "      </Item>")
+#             end
+#             println(io, "    </Data>")
+#             println(io, "  </Dataset>")
+#         end
 
-        println(io, "</MoldflowResults>")
-    end
+#         println(io, "</MoldflowResults>")
+#     end
 
-    return (udm_path, xml_path)
-end
+#     return (udm_path, xml_path)
+# end

@@ -397,9 +397,3 @@ struct SurfaceFlowData{T<:AbstractFloat}
     heat_cache::Base.RefValue{Any}
 end
 
-
-
-#### POLYMERS
-
-
-
