@@ -20,10 +20,13 @@ Base.@kwdef mutable struct AppState
     meshdata::Observable{MeshData}                          # Active surface mesh
 
     # Voxelization & Solver State
+    solver_mode::Observable{Symbol} = Observable(:voxel_3d) # Active solver (:voxel_3d, :surface_2_5d)
     res::Observable{Int}                                    # Max axis voxels
     max_voxel_res::Int = 5_000                              # Upper limit of voxel resolution
     voxel_confirmed::Observable{Bool}                       # Solver confirmation flag
-    voxeldata::Observable{VoxelData}                        # Voxelized part grid
+    voxeldata::Observable{Any}                              # Voxelized part grid (or nothing in surface mode)
+    surface_data::Observable{Any} = Observable{Any}(nothing)# Geometry-only surface solver cache
+    char_dx::Observable{Float32}                            # Characteristic mesh/voxel length scale
     gates::Observable{Vector{ValveGate}}                    # Interactive valve gates
     solver_gates::Observable{Vector{ValveGate}}             # Solver-ready gates
     last_stats::Base.RefValue{Any}                          # Cached projection stats
@@ -150,7 +153,7 @@ function find_near_gate(state::AppState, mp)
     isempty(gts) && return 0
 
     scene = state.lscene.scene
-    dx = Float32(state.voxeldata[].voxel_spacing[1])
+    dx = state.char_dx[]
     mouse_px = Point2f(mp[1], mp[2])
     mouse_local = mouse_px - Point2f(scene.viewport[].origin)
 
@@ -176,6 +179,67 @@ function find_near_gate(state::AppState, mp)
     return best_idx
 end
 
+
+function _mean_mesh_edge_length(md::MeshData)::Float32
+    coords = GeometryBasics.coordinates(md.mesh)
+    faces = GeometryBasics.faces(md.mesh)
+    isempty(faces) && return 1.0f0
+
+    total = 0.0
+    n_edges = 0
+    @inbounds for f in faces
+        p1, p2, p3 = coords[f[1]], coords[f[2]], coords[f[3]]
+        total += norm(p2 - p1) + norm(p3 - p2) + norm(p1 - p3)
+        n_edges += 3
+    end
+    len = n_edges > 0 ? Float32(total / n_edges) : 1.0f0
+    return isfinite(len) && len > 1f-6 ? len : 1.0f0
+end
+
+function _mesh_bbox_diag(md::MeshData)::Float32
+    coords = GeometryBasics.coordinates(md.mesh)
+    isempty(coords) && return 1.0f0
+    pmin = Vec3f(coords[1])
+    pmax = Vec3f(coords[1])
+    @inbounds for p in coords
+        v = Vec3f(p)
+        pmin = min.(pmin, v)
+        pmax = max.(pmax, v)
+    end
+    d = norm(pmax - pmin)
+    return isfinite(d) && d > 1f-6 ? d : 1.0f0
+end
+
+function _with_computed_gate_delays_core(
+    gates::AbstractVector{ValveGate},
+    L_char::Float32,
+    F_char::Float32;
+    r_ref::Float32 = 2.0f0,
+    power::Float32 = 2.2f0,
+    alpha::Float32 = 0.035f0
+    )::Vector{ValveGate}
+
+    isempty(gates) && return ValveGate[]
+
+    t_ref = L_char / max(F_char, 1f-6)
+
+    raw_times = Vector{Float32}(undef, length(gates))
+    @inbounds for (i, g) in enumerate(gates)
+        r = clamp(Float32(g.radius), GATE_RADIUS_MIN, GATE_RADIUS_MAX)
+        ratio = max(r_ref / r, 1.0f0)
+        raw_times[i] = alpha * t_ref * (ratio^power - 1.0f0)
+    end
+
+    t0 = minimum(raw_times)
+    return [
+        ValveGate(
+            position  = g.position,
+            radius    = g.radius,
+            open_time = raw_times[i] - t0
+        )
+        for (i, g) in enumerate(gates)
+    ]
+end
 
 """
     with_computed_gate_delays(gates::AbstractVector{ValveGate}, vd::VoxelData;
@@ -216,24 +280,66 @@ function with_computed_gate_delays(
     end
 
     F_char = count_F > 0 ? Float32(sum_F / count_F) : base_h2
-    t_ref = L_char / max(F_char, 1f-6)
+    return _with_computed_gate_delays_core(gates, L_char, F_char; r_ref, power, alpha)
+end
 
-    raw_times = Vector{Float32}(undef, length(gates))
-    @inbounds for (i, g) in enumerate(gates)
-        r = clamp(Float32(g.radius), GATE_RADIUS_MIN, GATE_RADIUS_MAX)
-        ratio = max(r_ref / r, 1.0f0)
-        raw_times[i] = alpha * t_ref * (ratio^power - 1.0f0)
+function with_computed_gate_delays(
+    gates::AbstractVector{ValveGate},
+    mode::Symbol,
+    md::MeshData,
+    vd,
+    surface_data;
+    r_ref::Float32 = 2.0f0,
+    power::Float32 = 2.2f0,
+    alpha::Float32 = 0.035f0
+    )::Vector{ValveGate}
+
+    isempty(gates) && return ValveGate[]
+
+    if mode === :voxel_3d && vd !== nothing
+        return with_computed_gate_delays(gates, vd; r_ref, power, alpha)
     end
 
-    t0 = minimum(raw_times)
-    return [
-        ValveGate(
-            position  = g.position,
-            radius    = g.radius,
-            open_time = raw_times[i] - t0
-        )
-        for (i, g) in enumerate(gates)
-    ]
+    L_char = _mesh_bbox_diag(md)
+    F_char = if surface_data !== nothing && hasproperty(surface_data, :thickness)
+        thk = surface_data.thickness
+        isempty(thk) ? (2.0f0 * _mean_mesh_edge_length(md))^2 :
+            Float32(sum(abs2, thk) / length(thk))
+    else
+        (2.0f0 * _mean_mesh_edge_length(md))^2
+    end
+    return _with_computed_gate_delays_core(gates, L_char, F_char; r_ref, power, alpha)
+end
+
+function compute_gate_delays(state::AppState, gates::AbstractVector{ValveGate} = state.gates[])
+    return with_computed_gate_delays(
+        gates,
+        state.solver_mode[],
+        state.meshdata[],
+        state.voxeldata[],
+        state.surface_data[],
+    )
+end
+
+"""
+    run_flow_solver(mode::Symbol, md::MeshData, vd, surface_data, gates::AbstractVector{ValveGate})
+
+Dispatches the flow-front Eikonal solve and surface stats extraction according to `mode`.
+"""
+function run_flow_solver(
+    mode::Symbol,
+    md::MeshData,
+    vd,
+    surface_data,
+    gts::AbstractVector{ValveGate},
+)
+    if mode === :voxel_3d
+        vd === nothing && error("VoxelData is required for :voxel_3d solver mode")
+        sol = solve_eikonal_fim_ka(vd, gts)
+        return project_voxel_to_mesh_triangles(md, vd, sol)
+    else
+        error("Solver mode :$mode is not yet implemented")
+    end
 end
 
 
@@ -337,21 +443,26 @@ function init_app_state()::AppState
         )
     )
 
+    solver_mode = Observable(:voxel_3d)
     res = Observable(100)
     voxel_confirmed = Observable(true)
 
-    voxeldata = map!(Observable{VoxelData}(), meshdata, res) do md, r
-        VoxelData(md; res = r)
+    voxeldata = map!(Observable{Any}(), meshdata, res, solver_mode) do md, r, mode
+        mode === :voxel_3d ? VoxelData(md; res = r) : nothing
+    end
+    surface_data = Observable{Any}(nothing)
+    char_dx = lift(voxeldata, meshdata, solver_mode) do vd, md, mode
+        (mode === :voxel_3d && vd !== nothing) ? Float32(vd.voxel_spacing[1]) : _mean_mesh_edge_length(md)
     end
 
     init_pos = Point3f(first(meshdata[].mesh.position))
-    init_r   = Float32(voxeldata[].voxel_spacing[1])
+    init_r   = char_dx[]
     gates = Observable([ValveGate(position = init_pos, open_time = 0.0f0, radius = init_r)])
-    solver_gates = Observable(with_computed_gate_delays(gates[], voxeldata[]))
+    solver_gates = Observable(with_computed_gate_delays(gates[], solver_mode[], meshdata[], voxeldata[], surface_data[]))
 
     
     last_stats = Ref{Any}(
-        project_voxel_to_mesh_triangles(meshdata[], voxeldata[], solve_eikonal_fim_ka(voxeldata[], solver_gates[]))
+        run_flow_solver(solver_mode[], meshdata[], voxeldata[], surface_data[], solver_gates[])
     )
 
 
@@ -363,13 +474,12 @@ function init_app_state()::AppState
     fot_probe_pos = Observable(init_probe_pos)
 
     status_label_text = Observable("Ready")
-    stats = map!(Observable{Any}(), meshdata, voxeldata, solver_gates, voxel_confirmed) do md, vd, gts, confirmed
+    stats = map!(Observable{Any}(), solver_mode, meshdata, voxeldata, surface_data, solver_gates, voxel_confirmed) do mode, md, vd, sdata, gts, confirmed
         confirmed || return last_stats[]
         t0 = time()
         # set_status!(state, "Solving ..."; flush = true)
         status_label_text[] = "Solving ..."
-        sol = solve_eikonal_fim_ka(vd, gts)
-        res_stats = project_voxel_to_mesh_triangles(md, vd, sol)
+        res_stats = run_flow_solver(mode, md, vd, sdata, gts)
         last_stats[] = res_stats
         dt_ms = round(Int, (time() - t0) * 1000)
         status_label_text[] = "Solved flow & projected stats in $(dt_ms) ms"
@@ -428,7 +538,7 @@ function init_app_state()::AppState
 
     slice_axis = Observable(3)
     slice_idx  = Observable(1)
-    slice_max  = lift((vd, ax) -> max(size(vd.grid, ax), 1), voxeldata, slice_axis)
+    slice_max  = lift((vd, ax) -> vd === nothing ? 1 : max(size(vd.grid, ax), 1), voxeldata, slice_axis)
 
     on(slice_max) do mx
         slice_idx[] = clamp(round(Int, mx / 2), 1, mx)
@@ -465,9 +575,12 @@ function init_app_state()::AppState
         cad_min_curv       = cad_min_curv,
         cad_circle_pts     = cad_circle_pts,
         meshdata           = meshdata,
+        solver_mode        = solver_mode,
         res                = res,
         voxel_confirmed    = voxel_confirmed,
         voxeldata          = voxeldata,
+        surface_data       = surface_data,
+        char_dx            = char_dx,
         gates              = gates,
         solver_gates       = solver_gates,
         last_stats         = last_stats,
@@ -500,11 +613,11 @@ function init_app_state()::AppState
 
     on(state.meshdata) do md
         c1 = first_triangle_centroid(md)
-        r_def = max(Float32(state.voxeldata[].voxel_spacing[1]), 1.5f0)
+        r_def = max(state.char_dx[], 1.5f0)
         new_gates = [ValveGate(position = c1, open_time = 0.0f0, radius = r_def)]
         state.dragged_gate[] = 0
         state.gates[] = new_gates
-        state.solver_gates[] = with_computed_gate_delays(new_gates, state.voxeldata[])
+        state.solver_gates[] = compute_gate_delays(state, new_gates)
 
         faces  = GeometryBasics.faces(md.mesh)
         coords = GeometryBasics.coordinates(md.mesh)
@@ -521,7 +634,8 @@ function init_app_state()::AppState
     end
 
     on(state.res) do _
-        updated = with_computed_gate_delays(state.gates[], state.voxeldata[])
+        state.solver_mode[] === :voxel_3d || return
+        updated = compute_gate_delays(state)
         state.gates[] = updated
         state.solver_gates[] = updated
     end
@@ -684,8 +798,7 @@ function configure_cad_camera!(state::AppState)
 end
 
 function build_gate_meshes(state::AppState)
-    return lift(state.gates, state.stats, state.voxeldata, state.hovered_gate) do gts, st, vd, h_idx
-        dx = Float32(vd.voxel_spacing[1])
+    return lift(state.gates, state.stats, state.char_dx, state.hovered_gate) do gts, st, dx, h_idx
         centroids = st.centroids
         normals   = st.normals
 
@@ -746,7 +859,7 @@ end
 function build_voxel_slice_points(state::AppState)
     return lift(state.voxeldata, state.slice_axis, state.slice_idx, state.voxel_confirmed) do vd, ax, idx, confirmed
         pts = Point3f[]
-        confirmed && return pts
+        (confirmed || vd === nothing) && return pts
 
         grid = vd.grid
         nx, ny, nz = size(grid)
@@ -946,11 +1059,10 @@ function setup_diagnostic_overlays_3d!(state::AppState)
         state.meshdata,
         state.stats,
         state.vertex_itp_f32,
-        state.voxeldata,
+        state.char_dx,
         state.show_flow_dirs,
-    ) do md, st, itp, vd, visible
+    ) do md, st, itp, dx, visible
         visible || return Point3f[]
-        dx = Float32(vd.voxel_spacing[1])
         return build_surface_streamlines(
             md, st, itp, dx;
             sep_dist = 1.0f0 * dx,
@@ -968,11 +1080,10 @@ function setup_diagnostic_overlays_3d!(state::AppState)
         visible = state.show_flow_dirs,
     )
 
-    weld_segments = lift(state.stats, state.voxeldata, state.show_weld_lines) do st, vd, visible
+    weld_segments = lift(state.stats, state.char_dx, state.show_weld_lines) do st, dx, visible
         pts = Point3f[]
         visible || return pts
 
-        dx = Float32(vd.voxel_spacing[1])
         normal_offset = 0.12f0 * dx
         half_len      = 0.55f0 * dx
         centroids = st.centroids
@@ -1013,11 +1124,10 @@ function setup_diagnostic_overlays_3d!(state::AppState)
         visible = state.show_weld_lines,
     )
 
-    air_trap_pts = lift(state.stats, state.voxeldata, state.show_air_traps) do st, vd, visible
+    air_trap_pts = lift(state.stats, state.char_dx, state.show_air_traps) do st, dx, visible
         pts = Point3f[]
         visible || return pts
 
-        dx = Float32(vd.voxel_spacing[1])
         normal_offset = 0.15f0 * dx
         centroids = st.centroids
         normals   = st.normals
@@ -1031,7 +1141,7 @@ function setup_diagnostic_overlays_3d!(state::AppState)
         return pts
     end
 
-    air_trap_radius = @lift(0.65f0 * Float32($(state.voxeldata).voxel_spacing[1]))
+    air_trap_radius = @lift(0.65f0 * $(state.char_dx))
 
     meshscatter!(
         lscene,
@@ -1107,7 +1217,7 @@ function register_interaction_handlers!(state::AppState)
                     state.hovered_gate[] = state.show_gates[] ? find_near_gate(state, events(fig).mouseposition[]) : 0
                     if state.gate_moved[]
                         state.gate_moved[] = false
-                        updated = with_computed_gate_delays(state.gates[], state.voxeldata[])
+                        updated = compute_gate_delays(state)
                         state.gates[] = updated
                         state.solver_gates[] = updated
                     end
@@ -1199,10 +1309,10 @@ function register_interaction_handlers!(state::AppState)
             new_pos = pick_surface_hit(state, mp)
             if new_pos !== nothing
                 gts = copy(state.gates[])
-                default_r = isempty(gts) ? Float32(state.voxeldata[].voxel_spacing[1]) : gts[end].radius
+                default_r = isempty(gts) ? state.char_dx[] : gts[end].radius
                 push!(gts, ValveGate(position = new_pos.position, open_time = 0.0f0, radius = default_r))
                 state.dragged_gate[] = 0
-                updated = with_computed_gate_delays(gts, state.voxeldata[])
+                updated = compute_gate_delays(state, gts)
                 state.gates[] = updated
                 state.solver_gates[] = updated
                 state.hovered_gate[] = length(gts)
@@ -1217,7 +1327,7 @@ function register_interaction_handlers!(state::AppState)
                     new_gts = copy(gts)
                     deleteat!(new_gts, target_idx)
                     state.dragged_gate[] = 0
-                    updated = with_computed_gate_delays(new_gts, state.voxeldata[])
+                    updated = compute_gate_delays(state, new_gts)
                     state.gates[] = updated
                     state.solver_gates[] = updated
                     state.hovered_gate[] = find_near_gate(state, mp)
@@ -2231,15 +2341,19 @@ function apply_project_to_state!(state::AppState, proj::NamedTuple)
     state.cad_min_curv[]     = proj.cad_min_curv
     state.cad_circle_pts[]   = proj.cad_circle_pts
 
-    # 2. Set `res.val` silently before `meshdata[]` so `voxeldata` computes once
+    # 2. Set `solver_mode.val` and `res.val` silently before `meshdata[]` so domain data computes once
+    if hasproperty(proj, :solver_mode)
+        state.solver_mode.val = proj.solver_mode
+    end
     state.res.val    = proj.res
     state.meshdata[] = proj.meshdata
+    notify(state.solver_mode)
     notify(state.res)
 
     # 3. Override the default single gate created by `on(state.meshdata)`
     restored_gates = isempty(proj.gates) ? state.gates[] : proj.gates
     state.gates[]        = restored_gates
-    state.solver_gates[] = with_computed_gate_delays(restored_gates, state.voxeldata[])
+    state.solver_gates[] = compute_gate_delays(state, restored_gates)
 
     # 4. Restore material & layer settings, then trigger solver + FOT reconstruction
     state.polymer[]             = proj.polymer
