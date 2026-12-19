@@ -2407,7 +2407,6 @@ function build_save_load_panel!(state::AppState, voxpanel::Observable{Rect2f})
     export_specs = Dict(
         :vtu      => (filter = "vtu",  ext = ".vtu", fn = export_surface_vtu,      label = "VTU file"),
         :csv      => (filter = "csv",  ext = ".csv", fn = export_surface_csv,      label = "CSV"),
-        :moldflow => (filter = ".udm", ext = nothing, fn = export_surface_moldflow, label = "Moldflow"),
     )
 
     on(btn_export.clicks) do _

@@ -97,6 +97,7 @@ struct HeatSolverCache{F1<:Factorization{Float64}, F2<:Factorization{Float64}}
     mass::Vector{Float64}
     partner_v::Vector{Int32}
     dt_gap::Vector{Float32}
+    vert_thickness::Vector{Float32}
     inv_F::Vector{Float64}
     tri_normals::Vector{SVector{3, Float64}}
 end
@@ -109,6 +110,18 @@ function build_heat_cache(md::MeshData, sdata::SurfaceFlowData)::HeatSolverCache
 
     vcsr = _build_vertex_tri_csr(faces, n_verts)
     partner_v, dt_gap = _build_vertex_partners(coords, faces, vcsr, sdata)
+
+    vert_thickness = zeros(Float32, n_verts)
+    @inbounds for v in 1:n_verts
+        k0, k1 = vcsr.offsets[v], vcsr.offsets[v + 1] - 1
+        if k1 >= k0
+            h_acc = 0.0f0
+            for k in k0:k1
+                h_acc += Float32(sdata.thickness[Int(vcsr.tris[k])])
+            end
+            vert_thickness[v] = h_acc / Float32(k1 - k0 + 1)
+        end
+    end
 
     mass = zeros(Float64, n_verts)
     inv_F = Vector{Float64}(undef, n_tris)
@@ -201,7 +214,7 @@ function build_heat_cache(md::MeshData, sdata::SurfaceFlowData)::HeatSolverCache
     heat_factor    = cholesky(Symmetric(A_heat))
     poisson_factor = cholesky(Symmetric(A_pois))
 
-    return HeatSolverCache(heat_factor, poisson_factor, mass, partner_v, dt_gap, inv_F, tri_normals)
+    return HeatSolverCache(heat_factor, poisson_factor, mass, partner_v, dt_gap, vert_thickness, inv_F, tri_normals)
 end
 
 function get_heat_cache(md::MeshData, sdata::SurfaceFlowData)::HeatSolverCache
@@ -217,6 +230,8 @@ end
 function _collect_gate_groups(
     coords::AbstractVector,
     partner_v::Vector{Int32},
+    vert_thickness::Vector{Float32},
+    char_dx::Float32,
     gates::AbstractVector{ValveGate},
 )
     n_verts = length(coords)
@@ -224,38 +239,47 @@ function _collect_gate_groups(
 
     for g in gates
         gp = SVector{3, Float32}(g.position)
-        r2 = Float32(g.radius)^2
         t0 = Float32(g.open_time)
         verts = get!(Vector{Int}, groups, t0)
-        found = false
+        n_verts == 0 && continue
 
-        if r2 > 0.0f0
-            @inbounds for v in 1:n_verts
-                if sum(abs2, SVector{3, Float32}(coords[v]) - gp) <= r2
-                    push!(verts, v)
-                    vp = Int(partner_v[v])
-                    vp > 0 && push!(verts, vp)
-                    found = true
-                end
+        # Find nearest vertex to sample local wall thickness at the gate
+        best_v = 1
+        best_d2 = Inf32
+        @inbounds for v in 1:n_verts
+            d2 = sum(abs2, SVector{3, Float32}(coords[v]) - gp)
+            if d2 < best_d2
+                best_d2 = d2
+                best_v = v
             end
         end
 
-        if !found && n_verts > 0
-            best_v = 1
-            best_d2 = Inf32
-            @inbounds for v in 1:n_verts
-                d2 = sum(abs2, SVector{3, Float32}(coords[v]) - gp)
-                if d2 < best_d2
-                    best_d2 = d2
-                    best_v = v
-                end
+        h_gate = vert_thickness[best_v]
+        # Seed over a spherical ball of at least gate radius, wall thickness, or 1.5*char_dx
+        # so contours radiate smoothly and spherically from the gate without point singularities.
+        r_seed = max(Float32(g.radius), h_gate, 1.5f0 * char_dx)
+        r2 = r_seed * r_seed
+        found = false
+
+        @inbounds for v in 1:n_verts
+            if sum(abs2, SVector{3, Float32}(coords[v]) - gp) <= r2
+                push!(verts, v)
+                vp = Int(partner_v[v])
+                vp > 0 && push!(verts, vp)
+                found = true
             end
+        end
+
+        if !found
             push!(verts, best_v)
             vp = Int(partner_v[best_v])
             vp > 0 && push!(verts, vp)
         end
     end
 
+    for (_, vs) in groups
+        unique!(vs)
+    end
     return groups
 end
 
@@ -280,7 +304,9 @@ function solve_eikonal_surface_heat(
     (n_verts == 0 || n_tris == 0 || isempty(gates)) && return fill(Inf32, n_verts)
 
     cache = get_heat_cache(md, sdata)
-    groups = _collect_gate_groups(coords, cache.partner_v, gates)
+    groups = _collect_gate_groups(
+        coords, cache.partner_v, cache.vert_thickness, Float32(sdata.char_dx), gates
+    )
 
     T_out = fill(Inf32, n_verts)
     u0 = zeros(Float64, n_verts)
