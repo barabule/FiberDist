@@ -1091,3 +1091,472 @@ function gates_to_voxels(
     return gate_voxels
 end
 
+
+# =============================================================================
+# 2.5D Surface Thickness Estimation & Opposite-Skin Coupling
+# =============================================================================
+
+@inline function _closest_point_on_triangle(
+    p::SVector{3, T},
+    a::SVector{3, T},
+    b::SVector{3, T},
+    c::SVector{3, T},
+)::SVector{3, T} where {T<:AbstractFloat}
+    ab = b - a
+    ac = c - a
+    ap = p - a
+
+    d1 = dot(ab, ap)
+    d2 = dot(ac, ap)
+    (d1 <= zero(T) && d2 <= zero(T)) && return a
+
+    bp = p - b
+    d3 = dot(ab, bp)
+    d4 = dot(ac, bp)
+    (d3 >= zero(T) && d4 <= d3) && return b
+
+    vc = d1 * d4 - d3 * d2
+    if vc <= zero(T) && d1 >= zero(T) && d3 <= zero(T)
+        v = d1 / (d1 - d3)
+        return a + v * ab
+    end
+
+    cp = p - c
+    d5 = dot(ab, cp)
+    d6 = dot(ac, cp)
+    (d6 >= zero(T) && d5 <= d6) && return c
+
+    vb = d5 * d2 - d1 * d6
+    if vb <= zero(T) && d2 >= zero(T) && d6 <= zero(T)
+        w = d2 / (d2 - d6)
+        return a + w * ac
+    end
+
+    va = d3 * d6 - d5 * d4
+    if va <= zero(T) && (d4 - d3) >= zero(T) && (d5 - d6) >= zero(T)
+        w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return b + w * (c - b)
+    end
+
+    denom = one(T) / (va + vb + vc)
+    v = vb * denom
+    w = vc * denom
+    return a + ab * v + ac * w
+end
+
+function _triangle_geometry(md::MeshData, ::Type{T} = Float32) where {T<:AbstractFloat}
+    coords = GeometryBasics.coordinates(md.mesh)
+    faces  = GeometryBasics.faces(md.mesh)
+    n_tris = length(faces)
+
+    centroids = Vector{SVector{3, T}}(undef, n_tris)
+    normals   = Vector{SVector{3, T}}(undef, n_tris)
+
+    edge_sum = 0.0
+    @inbounds for i in 1:n_tris
+        f = faces[i]
+        p1 = SVector{3, T}(coords[f[1]])
+        p2 = SVector{3, T}(coords[f[2]])
+        p3 = SVector{3, T}(coords[f[3]])
+
+        centroids[i] = (p1 + p2 + p3) / T(3)
+        n_raw = cross(p2 - p1, p3 - p1)
+        n_len = norm(n_raw)
+        normals[i] = n_len > T(1e-12) ? (n_raw / n_len) : SVector{3, T}(0, 0, 1)
+
+        edge_sum += Float64(norm(p2 - p1) + norm(p3 - p2) + norm(p1 - p3))
+    end
+
+    char_dx = n_tris > 0 ? T(edge_sum / (3 * n_tris)) : one(T)
+    (isfinite(char_dx) && char_dx > T(1e-6)) || (char_dx = one(T))
+    return centroids, normals, char_dx
+end
+
+function _compute_thickness_shrinking_ball(
+    md::MeshData,
+    centroids::Vector{SVector{3, T}},
+    normals::Vector{SVector{3, T}},
+    tri_tree::KDTree,
+    char_dx::T;
+    max_iters::Int = 8,
+) where {T<:AbstractFloat}
+    n_tris = length(centroids)
+    coords = GeometryBasics.coordinates(md.mesh)
+    faces  = GeometryBasics.faces(md.mesh)
+    bvh    = md.tlas
+
+    bbox = GeometryBasics.Rect3(md.mesh)
+    min_b, max_b = extrema(bbox)
+    bbox_diag = T(norm(max_b - min_b))
+    max_r = T(0.5) * max(bbox_diag, char_dx)
+    eps_origin = max(T(1e-3) * char_dx, T(1e-5))
+    k_cand = min(12, n_tris)
+
+    thickness    = Vector{T}(undef, n_tris)
+    contact_pts  = Vector{SVector{3, T}}(undef, n_tris)
+    contact_tris = zeros(Int32, n_tris)
+
+    Threads.@threads for i in 1:n_tris
+        @inbounds begin
+            p = centroids[i]
+            n_in = -normals[i]
+
+            # Initial radius bound from single inward ray against BVH
+            ray = Raycore.Ray(o = Point3{T}(p + eps_origin * n_in), d = n_in)
+            hit_found, _, hit_dist, _, _ = Raycore.closest_hit(bvh, ray)
+            r = (hit_found && hit_dist > eps_origin) ?
+                min(T(0.5) * (T(hit_dist) + eps_origin), max_r) : max_r
+
+            best_q = p + T(2) * r * n_in
+            best_j = Int32(0)
+
+            for _ in 1:max_iters
+                c = p + r * n_in
+                idxs, _ = knn(tri_tree, c, k_cand)
+
+                cand_q = best_q
+                cand_j = Int32(0)
+                cand_d2 = T(Inf)
+
+                for j in idxs
+                    j == i && continue
+                    f = faces[j]
+                    q = _closest_point_on_triangle(
+                        c,
+                        SVector{3, T}(coords[f[1]]),
+                        SVector{3, T}(coords[f[2]]),
+                        SVector{3, T}(coords[f[3]]),
+                    )
+                    d2 = sum(abs2, q - c)
+                    if d2 < cand_d2
+                        cand_d2 = d2
+                        cand_q  = q
+                        cand_j  = Int32(j)
+                    end
+                end
+
+                cand_j == 0 && break
+                qp = cand_q - p
+                denom = dot(qp, n_in)
+                denom > T(1e-5) * max(r, char_dx) || break
+
+                r_new = sum(abs2, qp) / (T(2) * denom)
+                if r_new < r * T(0.999)
+                    r = max(r_new, T(1e-4) * char_dx)
+                    best_q = cand_q
+                    best_j = cand_j
+                else
+                    best_q = cand_q
+                    best_j = cand_j
+                    break
+                end
+            end
+
+            thickness[i]    = T(2) * r
+            contact_pts[i]  = best_q
+            contact_tris[i] = best_j
+        end
+    end
+
+    return thickness, contact_pts, contact_tris
+end
+
+function _compute_thickness_tiled_edt(
+    md::MeshData,
+    centroids::Vector{SVector{3, T}},
+    normals::Vector{SVector{3, T}},
+    char_dx::T;
+    tile_dx::Union{Nothing, Real} = nothing,
+    tile_core_vox::Int = 32,
+    halo_vox::Int = 12,
+) where {T<:AbstractFloat}
+    n_tris = length(centroids)
+    bvh = md.tlas
+
+    bbox = GeometryBasics.Rect3(md.mesh)
+    min_b, max_b = extrema(bbox)
+    span = max_b - min_b
+    max_span = T(maximum(span))
+    @assert max_span > zero(T) "Degenerate mesh bounding box with zero span."
+
+    dx = tile_dx === nothing ?
+        clamp(T(0.25) * char_dx, max_span / T(600), max_span / T(40)) :
+        T(tile_dx)
+    dx = max(dx, T(1e-4))
+
+    core_len = T(tile_core_vox) * dx
+    ntx = max(1, ceil(Int, span[1] / core_len))
+    nty = max(1, ceil(Int, span[2] / core_len))
+    ntz = max(1, ceil(Int, span[3] / core_len))
+
+    # Bin triangles into their unique core tile
+    tile_bins = Dict{NTuple{3, Int}, Vector{Int}}()
+    @inbounds for i in 1:n_tris
+        c = centroids[i]
+        tx = clamp(floor(Int, (c[1] - min_b[1]) / core_len) + 1, 1, ntx)
+        ty = clamp(floor(Int, (c[2] - min_b[2]) / core_len) + 1, 1, nty)
+        tz = clamp(floor(Int, (c[3] - min_b[3]) / core_len) + 1, 1, ntz)
+        key = (tx, ty, tz)
+        vec = get!(Vector{Int}, tile_bins, key)
+        push!(vec, i)
+    end
+
+    thickness = fill(zero(T), n_tris)
+    z_global_start = T(min_b[3]) - dx
+    ray_dir = SVector{3, T}(zero(T), zero(T), one(T))
+    eps_step = dx * T(1e-3)
+    dedup_tol = dx * T(1e-2)
+    ray_offsets = (
+        (dx * T(0.137), dx * T(0.271)),
+        (dx * T(-0.293), dx * T(0.119)),
+        (dx * T(0.156), dx * T(-0.341)),
+    )
+
+    for ((tx, ty, tz), tri_inds) in tile_bins
+        core_x0 = T(min_b[1]) + T(tx - 1) * core_len
+        core_y0 = T(min_b[2]) + T(ty - 1) * core_len
+        core_z0 = T(min_b[3]) + T(tz - 1) * core_len
+
+        ox = core_x0 - T(halo_vox) * dx
+        oy = core_y0 - T(halo_vox) * dx
+        oz = core_z0 - T(halo_vox) * dx
+
+        nx = tile_core_vox + 2 * halo_vox
+        ny = tile_core_vox + 2 * halo_vox
+        nz = tile_core_vox + 2 * halo_vox
+
+        dense_grid = zeros(Bool, nx, ny, nz)
+
+        Threads.@threads for j in 1:ny
+            hits       = T[]
+            clean_hits = T[]
+            votes      = zeros(UInt8, nz)
+            y_base     = oy + (T(j) - T(0.5)) * dx
+
+            for i in 1:nx
+                x_base = ox + (T(i) - T(0.5)) * dx
+                fill!(votes, UInt8(0))
+
+                for (rx, ry) in ray_offsets
+                    x = x_base + rx
+                    y = y_base + ry
+                    empty!(hits)
+
+                    curr_z = z_global_start
+                    while true
+                        ray = Raycore.Ray(o = Point3{T}(x, y, curr_z), d = ray_dir)
+                        hit_found, _, distance, _, _ = Raycore.closest_hit(bvh, ray)
+                        hit_found || break
+
+                        z_hit = curr_z + T(distance)
+                        push!(hits, z_hit)
+                        curr_z = z_hit + eps_step
+                    end
+
+                    if length(hits) >= 2
+                        sort!(hits)
+                        empty!(clean_hits)
+                        push!(clean_hits, hits[1])
+                        for h_idx in 2:length(hits)
+                            if (hits[h_idx] - clean_hits[end]) > dedup_tol
+                                push!(clean_hits, hits[h_idx])
+                            end
+                        end
+
+                        n_clean = length(clean_hits)
+                        for m in 1:2:(n_clean - 1)
+                            k_min = clamp(ceil(Int,  (clean_hits[m]     - oz) / dx + T(0.5)), 2, nz - 1)
+                            k_max = clamp(floor(Int, (clean_hits[m + 1] - oz) / dx + T(0.5)), 2, nz - 1)
+                            @inbounds for k in k_min:k_max
+                                votes[k] += UInt8(1)
+                            end
+                        end
+                    end
+                end
+
+                @inbounds for k in 2:(nz - 1)
+                    if votes[k] >= UInt8(2)
+                        dense_grid[i, j, k] = true
+                    end
+                end
+            end
+        end
+
+        tile_grid = BitArray(dense_grid)
+        thick_r_sq = compute_squared_thickness_u16(tile_grid)
+
+        @inbounds for idx in tri_inds
+            p_in = centroids[idx] - T(0.5) * dx * normals[idx]
+            ic = clamp(round(Int, (p_in[1] - ox) / dx + T(0.5)), 1, nx)
+            jc = clamp(round(Int, (p_in[2] - oy) / dx + T(0.5)), 1, ny)
+            kc = clamp(round(Int, (p_in[3] - oz) / dx + T(0.5)), 1, nz)
+
+            rsq = tile_grid[ic, jc, kc] ? T(thick_r_sq[ic, jc, kc]) : zero(T)
+            if rsq <= zero(T)
+                best_d2 = T(Inf)
+                for r in 1:3
+                    for kk in max(1, kc - r):min(nz, kc + r),
+                        jj in max(1, jc - r):min(ny, jc + r),
+                        ii in max(1, ic - r):min(nx, ic + r)
+                        tile_grid[ii, jj, kk] || continue
+                        d2 = T((ii - ic)^2 + (jj - jc)^2 + (kk - kc)^2)
+                        if d2 < best_d2
+                            best_d2 = d2
+                            rsq = T(thick_r_sq[ii, jj, kk])
+                        end
+                    end
+                    rsq > zero(T) && break
+                end
+            end
+
+            if rsq > zero(T)
+                thickness[idx] = T(2) * sqrt(rsq) * dx
+            end
+        end
+    end
+
+    return thickness
+end
+
+function _build_partner_links(
+    centroids::Vector{SVector{3, T}},
+    normals::Vector{SVector{3, T}},
+    thickness::Vector{T},
+    tri_tree::KDTree,
+    char_dx::T;
+    contact_pts::Union{Nothing, Vector{SVector{3, T}}} = nothing,
+    contact_tris::Union{Nothing, Vector{Int32}} = nothing,
+    min_opposing_dot::T = T(-0.65),
+) where {T<:AbstractFloat}
+    n_tris = length(centroids)
+    partner_idx = zeros(Int32, n_tris)
+    k_cand = min(8, n_tris)
+
+    Threads.@threads for i in 1:n_tris
+        @inbounds begin
+            h_i = thickness[i]
+            (isfinite(h_i) && h_i > zero(T)) || continue
+            max_dist = max(T(1.5) * h_i, T(2.5) * char_dx)
+
+            # First check shrinking-ball contact triangle if available
+            if contact_tris !== nothing
+                j0 = contact_tris[i]
+                if j0 > 0 && j0 != i &&
+                   dot(normals[i], normals[j0]) <= min_opposing_dot &&
+                   norm(centroids[j0] - centroids[i]) <= max_dist
+                    partner_idx[i] = j0
+                    continue
+                end
+            end
+
+            q_est = contact_pts !== nothing ? contact_pts[i] : (centroids[i] - h_i * normals[i])
+            idxs, _ = knn(tri_tree, q_est, k_cand)
+
+            best_j = Int32(0)
+            best_d2 = T(Inf)
+            for j in idxs
+                j == i && continue
+                dot(normals[i], normals[j]) <= min_opposing_dot || continue
+                norm(centroids[j] - centroids[i]) <= max_dist || continue
+                d2 = sum(abs2, centroids[j] - q_est)
+                if d2 < best_d2
+                    best_d2 = d2
+                    best_j = Int32(j)
+                end
+            end
+            partner_idx[i] = best_j
+        end
+    end
+
+    return partner_idx
+end
+
+function _fill_missing_thickness!(
+    thickness::Vector{T},
+    adj::MeshAdjacency,
+    char_dx::T,
+) where {T<:AbstractFloat}
+    n_tris = length(thickness)
+    fallback = max(T(0.25) * char_dx, T(1e-3))
+    buf = copy(thickness)
+
+    @inbounds for i in 1:n_tris
+        (isfinite(thickness[i]) && thickness[i] > zero(T)) && continue
+        acc = zero(T)
+        cnt = 0
+        for j in tri_neighbors(adj, i)
+            tj = buf[j]
+            if isfinite(tj) && tj > zero(T)
+                acc += tj
+                cnt += 1
+            end
+        end
+        thickness[i] = cnt > 0 ? (acc / T(cnt)) : fallback
+    end
+    return thickness
+end
+
+"""
+    SurfaceFlowData(md::MeshData;
+                    thickness_method::Symbol = :shrinking_ball,
+                    coupling_mode::Symbol = :instant,
+                    tile_dx::Union{Nothing, Real} = nothing,
+                    min_opposing_dot::Real = -0.65) -> SurfaceFlowData{Float32}
+
+Precomputes geometry-only local wall thickness `thickness` and opposite-skin coupling
+links `partner_idx` on `md.mesh` without allocating a full-part 3D voxel grid.
+"""
+function SurfaceFlowData(
+    md::MeshData;
+    thickness_method::Symbol = :shrinking_ball,
+    coupling_mode::Symbol = :instant,
+    tile_dx::Union{Nothing, Real} = nothing,
+    min_opposing_dot::Real = -0.65,
+)::SurfaceFlowData{Float32}
+    thickness_method in THICKNESS_METHODS || error("Unknown thickness_method :$thickness_method (expected one of $THICKNESS_METHODS)")
+    coupling_mode in COUPLING_MODES || error("Unknown coupling_mode :$coupling_mode (expected one of $COUPLING_MODES)")
+
+    centroids, normals, char_dx = _triangle_geometry(md, Float32)
+    n_tris = length(centroids)
+    if n_tris == 0
+        return SurfaceFlowData{Float32}(
+            Float32[], Int32[], centroids, normals, char_dx, thickness_method, coupling_mode
+        )
+    end
+
+    tri_tree = KDTree(centroids)
+
+    if thickness_method === :shrinking_ball
+        thickness, contact_pts, contact_tris = _compute_thickness_shrinking_ball(
+            md, centroids, normals, tri_tree, char_dx
+        )
+        _fill_missing_thickness!(thickness, md.adj, char_dx)
+        partner_idx = _build_partner_links(
+            centroids, normals, thickness, tri_tree, char_dx;
+            contact_pts = contact_pts,
+            contact_tris = contact_tris,
+            min_opposing_dot = Float32(min_opposing_dot),
+        )
+    else
+        thickness = _compute_thickness_tiled_edt(
+            md, centroids, normals, char_dx;
+            tile_dx = tile_dx,
+        )
+        _fill_missing_thickness!(thickness, md.adj, char_dx)
+        partner_idx = _build_partner_links(
+            centroids, normals, thickness, tri_tree, char_dx;
+            min_opposing_dot = Float32(min_opposing_dot),
+        )
+    end
+
+    return SurfaceFlowData{Float32}(
+        thickness,
+        partner_idx,
+        centroids,
+        normals,
+        char_dx,
+        thickness_method,
+        coupling_mode,
+    )
+end
+

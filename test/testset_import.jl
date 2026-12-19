@@ -736,3 +736,52 @@ end
     # Centroid is (11/3, 0.5/3, 0) ≈ (3.67, 0.17, 0); closest vertex is #3 at (1, 0.5, 0)
     @test v_marked == [3]
 end
+
+@testset "2.5D SurfaceFlowData Thickness & Coupling" begin
+    @test :voxel_3d in FD.SOLVER_MODES && :surface_2_5d in FD.SOLVER_MODES
+    @test :shrinking_ball in FD.THICKNESS_METHODS && :tiled_edt in FD.THICKNESS_METHODS
+    @test :instant in FD.COUPLING_MODES && :through_thickness in FD.COUPLING_MODES
+
+    # 1. Exact 2 mm plate: both :shrinking_ball and :tiled_edt should recover h ≈ 2.0 mm
+    #    and couple top/bottom faces via partner_idx
+    plate_mesh = FD.normal_mesh(GeometryBasics.Rect3f(Vec3f(0, 0, 0), Vec3f(40, 20, 2)))
+    plate_md   = FD.MeshData(plate_mesh)
+    n_plate    = length(plate_md.mesh.faces)
+
+    sfd_sb  = FD.SurfaceFlowData(plate_md; thickness_method = :shrinking_ball)
+    sfd_edt = FD.SurfaceFlowData(plate_md; thickness_method = :tiled_edt, tile_dx = 0.2f0)
+
+    for sfd in (sfd_sb, sfd_edt)
+        @test sfd isa FD.SurfaceFlowData{Float32}
+        @test length(sfd.thickness) == n_plate
+        @test length(sfd.partner_idx) == n_plate
+        @test all(isfinite, sfd.thickness) && all(>(0.0f0), sfd.thickness)
+
+        skin_tris = [i for i in 1:n_plate if abs(sfd.normals[i][3]) > 0.9f0]
+        @test !isempty(skin_tris)
+        @test all(i -> isapprox(sfd.thickness[i], 2.0f0; atol = 0.35f0), skin_tris)
+        @test all(i -> sfd.partner_idx[i] > 0, skin_tris)
+        @test all(i -> dot(sfd.normals[i], sfd.normals[sfd.partner_idx[i]]) < -0.9f0, skin_tris)
+    end
+
+    # 2. CAD part with ribs: compare 2.5D thickness distributions against 3D VoxelData projection
+    step_fn = joinpath(pkgdir(FD), "assets", "plate_with_ribs_2.step")
+    step_md = FD.load_step_mesh_as_surface(step_fn; target_element_size = 2.0, min_curvature_size = 1.0)
+    step_vd = FD.VoxelData(step_md; fullres = true, res = 100)
+    step_gt = [FD.ValveGate(position = FD.first_triangle_centroid(step_md), radius = 1.0f0)]
+    step_ft = FD.solve_eikonal_fim_ka(step_vd, step_gt)
+    step_st = FD.project_voxel_to_mesh_triangles(step_md, step_vd, step_ft)
+
+    step_sb  = FD.SurfaceFlowData(step_md; thickness_method = :shrinking_ball)
+    step_edt = FD.SurfaceFlowData(step_md; thickness_method = :tiled_edt, tile_dx = Float32(step_vd.voxel_spacing[1]))
+
+    vox_med = sort(step_st.thickness)[cld(length(step_st.thickness), 2)]
+    sb_med  = sort(step_sb.thickness)[cld(length(step_sb.thickness), 2)]
+    edt_med = sort(step_edt.thickness)[cld(length(step_edt.thickness), 2)]
+
+    @info "Median wall thickness (mm) | Voxel=$vox_med | ShrinkingBall=$sb_med | TiledEDT=$edt_med"
+    @test isapprox(sb_med, vox_med; rtol = 0.25)
+    @test isapprox(edt_med, vox_med; rtol = 0.25)
+    @test count(>(0), step_sb.partner_idx) > 0.5 * length(step_sb.partner_idx)
+    @test count(>(0), step_edt.partner_idx) > 0.5 * length(step_edt.partner_idx)
+end

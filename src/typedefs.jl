@@ -370,6 +370,33 @@ nitems(f::LayeredFOT)  = length(f.shell_avg)
 @inline Base.getindex(f::LayeredFOT, l::Int, i::Int) = f.layers[l, i]
 
 
+# =============================================================================
+# 2.5D Coupled Dual-Skin Surface FIM Types
+# =============================================================================
+
+const SOLVER_MODES      = (:voxel_3d, :surface_2_5d)
+const THICKNESS_METHODS = (:shrinking_ball, :tiled_edt)
+const COUPLING_MODES    = (:instant, :through_thickness)
+
+"""
+    SurfaceFlowData{T<:AbstractFloat}
+
+Geometry-only precomputed data for the 2.5D Coupled Dual-Skin Surface FIM solver.
+Stores per-triangle local wall thickness `thickness` (`h` in mesh units), opposite-skin
+coupling links `partner_idx` (`0` for uncoupled free edges/fillets), triangle geometry
+(`centroids`, `normals`), characteristic element size `char_dx`, and solver options.
+"""
+struct SurfaceFlowData{T<:AbstractFloat}
+    thickness::Vector{T}
+    partner_idx::Vector{Int32}
+    centroids::Vector{SVector{3, T}}
+    normals::Vector{SVector{3, T}}
+    char_dx::T
+    thickness_method::Symbol
+    coupling_mode::Symbol
+end
+
+
 
 #### POLYMERS
 
