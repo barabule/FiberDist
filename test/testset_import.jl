@@ -785,3 +785,143 @@ end
     @test count(>(0), step_sb.partner_idx) > 0.5 * length(step_sb.partner_idx)
     @test count(>(0), step_edt.partner_idx) > 0.5 * length(step_edt.partner_idx)
 end
+
+@testset "2.5D Surface FIM Solver" begin
+    nearest_tri(centroids, target) = argmin([sum(abs2, c - target) for c in centroids])
+
+    # 1. Stepped plate (2 mm thin side for x < 0, 4 mm thick side for x > 0), matching 3D solver test
+    did_init = !Bool(FD.gmsh.isInitialized())
+    did_init && FD.gmsh.initialize()
+    pts = Point3f[]
+    faces = GeometryBasics.TriangleFace{Int}[]
+    try
+        FD.gmsh.model.add("stepped_plate_2_5d")
+        v1 = FD.gmsh.model.occ.addBox(-25.0, 0.0, 0.0, 25.0, 50.0, 2.0)
+        v2 = FD.gmsh.model.occ.addBox(  0.0, 0.0, 0.0, 25.0, 50.0, 4.0)
+        FD.gmsh.model.occ.fuse([(3, v1)], [(3, v2)])
+        FD.gmsh.model.occ.synchronize()
+        FD.gmsh.option.setNumber("Mesh.CharacteristicLengthMin", 2.0)
+        FD.gmsh.option.setNumber("Mesh.CharacteristicLengthMax", 2.0)
+        FD.gmsh.model.mesh.generate(2)
+
+        node_tags, node_coords, _ = FD.gmsh.model.mesh.getNodes()
+        tag_to_idx = Dict{UInt64, Int}()
+        for (idx, tag) in enumerate(node_tags)
+            tag_to_idx[tag] = idx
+            push!(pts, Point3f(
+                Float32(node_coords[3idx - 2]),
+                Float32(node_coords[3idx - 1]),
+                Float32(node_coords[3idx]),
+            ))
+        end
+        elem_types, _, elem_node_tags = FD.gmsh.model.mesh.getElements(2)
+        for (etype, enodes) in zip(elem_types, elem_node_tags)
+            etype == 2 || continue
+            for k in 1:3:length(enodes)
+                push!(faces, FD.TriangleFace{Int}(
+                    tag_to_idx[enodes[k]],
+                    tag_to_idx[enodes[k + 1]],
+                    tag_to_idx[enodes[k + 2]],
+                ))
+            end
+        end
+        FD.gmsh.model.remove()
+    finally
+        did_init && FD.gmsh.finalize()
+    end
+
+    stepped_md = FD.MeshData(FD.normal_mesh(pts, faces))
+    sdata = FD.SurfaceFlowData(stepped_md; thickness_method = :shrinking_ball, coupling_mode = :instant)
+    gates = [FD.ValveGate(position = FD.Point3f(0.0f0, 25.0f0, 1.0f0), radius = 2.0f0)]
+
+    T_vert = FD.solve_eikonal_surface_fim(stepped_md, sdata, gates)
+    @test length(T_vert) == length(stepped_md.mesh.position)
+    @test all(isfinite, T_vert)
+    @test minimum(T_vert) == 0.0f0
+
+    st = FD.compute_surface_flow_stats(stepped_md, sdata, T_vert)
+    @test length(st.fill_time) == length(stepped_md.mesh.faces)
+    @test all(isfinite, st.fill_time)
+
+    tri_thin  = nearest_tri(st.centroids, FD.SVector{3, Float32}(-23.5f0, 48.5f0, 0.0f0))
+    tri_thick = nearest_tri(st.centroids, FD.SVector{3, Float32}( 23.5f0, 48.5f0, 0.0f0))
+    @test st.fill_time[tri_thick] < st.fill_time[tri_thin]
+    @test (st.fill_time[tri_thin] / st.fill_time[tri_thick]) > 2.5
+
+    u_thin  = st.flow_dir[tri_thin]
+    u_thick = st.flow_dir[tri_thick]
+    @test isapprox(FD.norm(u_thin),  1.0f0; atol = 1f-4)
+    @test isapprox(FD.norm(u_thick), 1.0f0; atol = 1f-4)
+    @test abs(u_thin[3])  < 1f-3
+    @test abs(u_thick[3]) < 1f-3
+
+    # Downstream LayeredFOT compatibility
+    lfot = FD.compute_triangle_layered_fot(st; n_layers = 6)
+    @test size(lfot.layers) == (6, length(stepped_md.mesh.faces))
+
+    # 2. Two-gate 2 mm plate (Gmsh-meshed): synchronized top/bottom skin filling + converging weld line near x = 20
+    did_init2 = !Bool(FD.gmsh.isInitialized())
+    did_init2 && FD.gmsh.initialize()
+    pts2 = Point3f[]
+    faces2 = GeometryBasics.TriangleFace{Int}[]
+    try
+        FD.gmsh.model.add("two_gate_plate_2_5d")
+        FD.gmsh.model.occ.addBox(0.0, 0.0, 0.0, 40.0, 10.0, 2.0)
+        FD.gmsh.model.occ.synchronize()
+        FD.gmsh.option.setNumber("Mesh.CharacteristicLengthMin", 2.0)
+        FD.gmsh.option.setNumber("Mesh.CharacteristicLengthMax", 2.0)
+        FD.gmsh.model.mesh.generate(2)
+
+        node_tags, node_coords, _ = FD.gmsh.model.mesh.getNodes()
+        tag_to_idx = Dict{UInt64, Int}()
+        for (idx, tag) in enumerate(node_tags)
+            tag_to_idx[tag] = idx
+            push!(pts2, Point3f(
+                Float32(node_coords[3idx - 2]),
+                Float32(node_coords[3idx - 1]),
+                Float32(node_coords[3idx]),
+            ))
+        end
+        elem_types, _, elem_node_tags = FD.gmsh.model.mesh.getElements(2)
+        for (etype, enodes) in zip(elem_types, elem_node_tags)
+            etype == 2 || continue
+            for k in 1:3:length(enodes)
+                push!(faces2, FD.TriangleFace{Int}(
+                    tag_to_idx[enodes[k]],
+                    tag_to_idx[enodes[k + 1]],
+                    tag_to_idx[enodes[k + 2]],
+                ))
+            end
+        end
+        FD.gmsh.model.remove()
+    finally
+        did_init2 && FD.gmsh.finalize()
+    end
+
+    plate_md   = FD.MeshData(FD.normal_mesh(pts2, faces2))
+    plate_sfd  = FD.SurfaceFlowData(plate_md; thickness_method = :shrinking_ball, coupling_mode = :instant)
+    gates_2 = [
+        FD.ValveGate(position = FD.Point3f(2.0f0, 5.0f0, 2.0f0),  radius = 1.5f0),
+        FD.ValveGate(position = FD.Point3f(38.0f0, 5.0f0, 2.0f0), radius = 1.5f0),
+    ]
+    T_plate = FD.solve_eikonal_surface_fim(plate_md, plate_sfd, gates_2)
+    st_2 = FD.compute_surface_flow_stats(plate_md, plate_sfd, T_plate)
+    @test all(isfinite, st_2.fill_time)
+    @test !isempty(st_2.masks.weld_lines)
+    @test !isempty(st_2.masks.air_traps)
+    weld_xs = sort([st_2.centroids[i][1] for i in st_2.masks.weld_lines])
+    @test 15.0f0 < weld_xs[cld(length(weld_xs), 2)] < 25.0f0
+
+    # Top and bottom skin triangles at the same (x, y) should have matching arrival times
+    tri_top = nearest_tri(st_2.centroids, FD.SVector{3, Float32}(10.0f0, 5.0f0, 2.0f0))
+    tri_bot = nearest_tri(st_2.centroids, FD.SVector{3, Float32}(10.0f0, 5.0f0, 0.0f0))
+    @test isapprox(st_2.fill_time[tri_top], st_2.fill_time[tri_bot]; rtol = 0.05)
+
+    # 3. GUI AppState mode switch to :surface_2_5d skips VoxelData and solves via 2.5D FIM
+    state = FD.init_app_state()
+    state.solver_mode[] = :surface_2_5d
+    @test state.voxeldata[] === nothing
+    @test state.surface_data[] isa FD.SurfaceFlowData
+    @test length(state.stats[].fill_time) == length(state.meshdata[].mesh.faces)
+    @test all(isfinite, state.stats[].fill_time)
+end

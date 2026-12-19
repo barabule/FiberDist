@@ -337,6 +337,10 @@ function run_flow_solver(
         vd === nothing && error("VoxelData is required for :voxel_3d solver mode")
         sol = solve_eikonal_fim_ka(vd, gts)
         return project_voxel_to_mesh_triangles(md, vd, sol)
+    elseif mode === :surface_2_5d
+        sdata = surface_data === nothing ? SurfaceFlowData(md) : surface_data
+        sol = solve_eikonal_surface_fim(md, sdata, gts)
+        return compute_surface_flow_stats(md, sdata, sol)
     else
         error("Solver mode :$mode is not yet implemented")
     end
@@ -450,7 +454,9 @@ function init_app_state()::AppState
     voxeldata = map!(Observable{Any}(), meshdata, res, solver_mode) do md, r, mode
         mode === :voxel_3d ? VoxelData(md; res = r) : nothing
     end
-    surface_data = Observable{Any}(nothing)
+    surface_data = map!(Observable{Any}(), meshdata, solver_mode) do md, mode
+        mode === :surface_2_5d ? SurfaceFlowData(md) : nothing
+    end
     char_dx = lift(voxeldata, meshdata, solver_mode) do vd, md, mode
         (mode === :voxel_3d && vd !== nothing) ? Float32(vd.voxel_spacing[1]) : _mean_mesh_edge_length(md)
     end

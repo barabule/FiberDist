@@ -28,6 +28,7 @@ include("import_mesh.jl") #stage I - load CAD, mesh and return MeshData struct
 include("voxelize.jl") #stage II voxelization - in/out, local thickness -> VoxelData
 
 include("solve_eikonal_parallel.jl") # stage III - parallel voxel eikonal
+include("solve_fim.jl") # stage III (alt) - 2.5D coupled dual-skin surface FIM
 
 include("tangent_projection.jl") # stage IV project to surface mesh per triangle and compute 2.5d local FOT per half thickness layer
 
