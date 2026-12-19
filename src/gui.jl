@@ -21,6 +21,8 @@ Base.@kwdef mutable struct AppState
 
     # Voxelization & Solver State
     solver_mode::Observable{Symbol} = Observable(:voxel_3d) # Active solver (:voxel_3d, :surface_2_5d)
+    surface_thickness_method::Observable{Symbol} = Observable(:shrinking_ball) # (:shrinking_ball, :tiled_edt)
+    surface_coupling_mode::Observable{Symbol} = Observable(:instant) # (:instant, :through_thickness)
     res::Observable{Int}                                    # Max axis voxels
     max_voxel_res::Int = 5_000                              # Upper limit of voxel resolution
     voxel_confirmed::Observable{Bool}                       # Solver confirmation flag
@@ -448,14 +450,24 @@ function init_app_state()::AppState
     )
 
     solver_mode = Observable(:voxel_3d)
+    surface_thickness_method = Observable(:shrinking_ball)
+    surface_coupling_mode = Observable(:instant)
     res = Observable(100)
     voxel_confirmed = Observable(true)
 
     voxeldata = map!(Observable{Any}(), meshdata, res, solver_mode) do md, r, mode
         mode === :voxel_3d ? VoxelData(md; res = r) : nothing
     end
-    surface_data = map!(Observable{Any}(), meshdata, solver_mode) do md, mode
-        mode === :surface_2_5d ? SurfaceFlowData(md) : nothing
+    surface_data = map!(
+        Observable{Any}(),
+        meshdata,
+        solver_mode,
+        surface_thickness_method,
+        surface_coupling_mode,
+    ) do md, mode, thk_method, cpl_mode
+        mode === :surface_2_5d ?
+            SurfaceFlowData(md; thickness_method = thk_method, coupling_mode = cpl_mode) :
+            nothing
     end
     char_dx = lift(voxeldata, meshdata, solver_mode) do vd, md, mode
         (mode === :voxel_3d && vd !== nothing) ? Float32(vd.voxel_spacing[1]) : _mean_mesh_edge_length(md)
@@ -579,10 +591,12 @@ function init_app_state()::AppState
         is_cad_file        = is_cad_file,
         cad_elem_size      = cad_elem_size,
         cad_min_curv       = cad_min_curv,
-        cad_circle_pts     = cad_circle_pts,
-        meshdata           = meshdata,
-        solver_mode        = solver_mode,
-        res                = res,
+        cad_circle_pts           = cad_circle_pts,
+        meshdata                 = meshdata,
+        solver_mode              = solver_mode,
+        surface_thickness_method = surface_thickness_method,
+        surface_coupling_mode    = surface_coupling_mode,
+        res                      = res,
         voxel_confirmed    = voxel_confirmed,
         voxeldata          = voxeldata,
         surface_data       = surface_data,
@@ -1597,34 +1611,83 @@ end
 
 function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f}, left_panel_w::Int)
     sc = state.overlay_scene
-    vox_panel_h = 166
+    is_voxel   = @lift($(state.solver_mode) === :voxel_3d)
+    is_surface = @lift($(state.solver_mode) === :surface_2_5d)
+    vox_panel_h = @lift($(is_voxel) ? 178 : 154)
 
-    vox_card_rect = lift(geom_card_rect) do g_rect
-        Rect2f(g_rect.origin[1], g_rect.origin[2] - vox_panel_h - 12, left_panel_w, vox_panel_h)
+    vox_card_rect = lift(geom_card_rect, vox_panel_h) do g_rect, h
+        Rect2f(g_rect.origin[1], g_rect.origin[2] - h - 12, left_panel_w, h)
     end
     draw_panel_card!(sc, vox_card_rect; alpha = 0.90)
 
     text!(
         sc,
-        @lift(Point2f($vox_card_rect.origin[1] + 12, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 16));
-        text = "Voxelization", fontsize = 13, font = :bold, color = :gray15,
+        @lift(Point2f($vox_card_rect.origin[1] + 12, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 18));
+        text = "Solver", fontsize = 13, font = :bold, color = :gray15,
         align = (:left, :center), overdraw = true,
     )
 
+    # Header row: 3D <-> 2.5D Toggle
     text!(
         sc,
-        @lift(Point2f($vox_card_rect.origin[1] + 12, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 42));
-        text = "Max Voxels:", fontsize = 11, color = :gray20,
+        @lift(Point2f($vox_card_rect.origin[1] + 114, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 18));
+        text = "3D", fontsize = 11,
+        font = @lift($(is_voxel) ? :bold : :regular),
+        color = @lift($(is_voxel) ? :gray10 : :gray45),
+        align = (:right, :center), overdraw = true,
+    )
+
+    tgl_solver = Toggle(
+        sc;
+        bbox = @lift(BBox(
+            $vox_card_rect.origin[1] + 120, $vox_card_rect.origin[1] + 158,
+            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 27,
+            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 9
+        )),
+        active = (state.solver_mode[] === :surface_2_5d),
+        tellwidth = false, tellheight = false,
+    )
+    set_overdraw_recursive!(tgl_solver.blockscene)
+
+    text!(
+        sc,
+        @lift(Point2f($vox_card_rect.origin[1] + 164, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 18));
+        text = "2.5D", fontsize = 11,
+        font = @lift($(is_surface) ? :bold : :regular),
+        color = @lift($(is_surface) ? :gray10 : :gray45),
         align = (:left, :center), overdraw = true,
+    )
+
+    on(tgl_solver.active) do act
+        target = act ? :surface_2_5d : :voxel_3d
+        if state.solver_mode[] !== target
+            lbl = act ? "2.5D Surface" : "3D Voxel"
+            set_status!(state, "Switching solver to $lbl...")
+            state.solver_mode[] = target
+        end
+    end
+    on(state.solver_mode) do m
+        target = (m === :surface_2_5d)
+        tgl_solver.active[] != target && (tgl_solver.active[] = target)
+    end
+
+    offscreen_bbox = BBox(-2000.0, -1999.0, -2000.0, -1999.0)
+
+    # --- 3D Voxel Controls ---
+    text!(
+        sc,
+        @lift(Point2f($vox_card_rect.origin[1] + 12, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 48));
+        text = "Max Voxels:", fontsize = 11, color = :gray20,
+        align = (:left, :center), overdraw = true, visible = is_voxel,
     )
 
     tb_res = Textbox(
         sc;
-        bbox = @lift(BBox(
+        bbox = @lift($(is_voxel) ? BBox(
             $vox_card_rect.origin[1] + 95, $vox_card_rect.origin[1] + left_panel_w - 12,
-            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 54,
-            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 30
-        )),
+            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 60,
+            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 36
+        ) : offscreen_bbox),
         stored_string = string(state.res[]), placeholder = "100",
         fontsize = 11, tellwidth = false, tellheight = false,
     )
@@ -1632,12 +1695,15 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
     track_textbox_focus!(state, tb_res)
 
     on(tb_res.stored_string) do s
+        state.solver_mode[] === :voxel_3d || return
         val = tryparse(Int, strip(s))
         if val !== nothing && 10 <= val <= state.max_voxel_res
             state.voxel_confirmed[] = false
             state.res[] != val && (state.res[] = val)
         end
     end
+
+    voxel_blocks = Any[tb_res]
 
     btn_w3 = (left_panel_w - 36) / 3
     axis_labels = ("X", "Y", "Z")
@@ -1648,15 +1714,16 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
 
         btn = Button(
             sc;
-            bbox = @lift(BBox(
+            bbox = @lift($(is_voxel) ? BBox(
                 $vox_card_rect.origin[1] + x_left, $vox_card_rect.origin[1] + x_right,
-                $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 88,
-                $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 64
-            )),
+                $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 94,
+                $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 70
+            ) : offscreen_bbox),
             label = @lift($(state.slice_axis) == ax ? "[$lbl_str]" : lbl_str),
             fontsize = 11, tellwidth = false, tellheight = false,
         )
         set_overdraw_recursive!(btn.blockscene)
+        push!(voxel_blocks, btn)
         on(btn.clicks) do _
             state.voxel_confirmed[] = false
             state.slice_axis[] = ax
@@ -1665,16 +1732,17 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
 
     slice_slider = Slider(
         sc;
-        bbox = @lift(BBox(
+        bbox = @lift($(is_voxel) ? BBox(
             $vox_card_rect.origin[1] + 12, $vox_card_rect.origin[1] + left_panel_w - 64,
-            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 118,
-            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 96
-        )),
+            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 124,
+            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 102
+        ) : offscreen_bbox),
         range = @lift(1:$(state.slice_max)),
         startvalue = state.slice_idx[],
         tellwidth = false, tellheight = false,
     )
     set_overdraw_recursive!(slice_slider.blockscene)
+    push!(voxel_blocks, slice_slider)
 
     on(slice_slider.value) do val
         state.slice_idx[] = val
@@ -1685,10 +1753,97 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
 
     text!(
         sc,
-        @lift(Point2f($vox_card_rect.origin[1] + left_panel_w - 58, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 107));
+        @lift(Point2f($vox_card_rect.origin[1] + left_panel_w - 58, $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 113));
         text = @lift("$( $(state.slice_idx) )/$( $(state.slice_max) )"),
-        fontsize = 10, color = :gray25, align = (:left, :center), overdraw = true,
+        fontsize = 10, color = :gray25, align = (:left, :center), overdraw = true, visible = is_voxel,
     )
+
+    # --- 2.5D Surface FIM Controls (GridLayout + Menus, matching Material/Save panels) ---
+    offscreen_surface_bbox = BBox(-2000.0, -2000.0 + (left_panel_w - 24), -2000.0, -1930.0)
+    gl_surface = GridLayout(
+        bbox = @lift($(is_surface) ? BBox(
+            $vox_card_rect.origin[1] + 12,
+            $vox_card_rect.origin[1] + left_panel_w - 12,
+            $vox_card_rect.origin[2] + 46,
+            $vox_card_rect.origin[2] + $vox_card_rect.widths[2] - 34
+        ) : offscreen_surface_bbox),
+        rowgap = 8,
+        colgap = 8,
+        alignmode = Inside(),
+    )
+    gl_surface.parent = state.fig
+
+    thk_options = [
+        ("Shrinking Ball", :shrinking_ball),
+        ("Tiled EDT",      :tiled_edt),
+    ]
+    thk_default = state.surface_thickness_method[] === :tiled_edt ? "Tiled EDT" : "Shrinking Ball"
+
+    Label(gl_surface[1, 1], "Thickness:"; fontsize = 11, color = :gray20, halign = :left, tellwidth = true)
+    menu_thickness = Menu(
+        gl_surface[1, 2];
+        options = thk_options,
+        default = thk_default,
+        direction = :down,
+        fontsize = 11,
+        textpadding = (6, 6, 4, 4),
+        tellwidth = false,
+        tellheight = false,
+    )
+
+    cpl_options = [
+        ("Instant (Δt=0)", :instant),
+        ("Through-Wall",   :through_thickness),
+    ]
+    cpl_default = state.surface_coupling_mode[] === :through_thickness ? "Through-Wall" : "Instant (Δt=0)"
+
+    Label(gl_surface[2, 1], "Coupling:"; fontsize = 11, color = :gray20, halign = :left, tellwidth = true)
+    menu_coupling = Menu(
+        gl_surface[2, 2];
+        options = cpl_options,
+        default = cpl_default,
+        direction = :down,
+        fontsize = 11,
+        textpadding = (6, 6, 4, 4),
+        tellwidth = false,
+        tellheight = false,
+    )
+
+    colsize!(gl_surface, 1, Auto())
+    colsize!(gl_surface, 2, Relative(0.68))
+
+    for elem in contents(gl_surface)
+        elem isa Label && set_overdraw_recursive!(elem.blockscene)
+    end
+    for m in (menu_thickness, menu_coupling)
+        set_overdraw_recursive!(m.blockscene)
+        on(m.is_open) do _
+            set_overdraw_recursive!(m.blockscene)
+        end
+    end
+
+    on(menu_thickness.selection) do sel
+        sel !== nothing && state.surface_thickness_method[] !== sel && (state.surface_thickness_method[] = sel)
+    end
+    on(state.surface_thickness_method) do m
+        menu_thickness.selection[] !== m && (menu_thickness.selection[] = m)
+    end
+
+    on(menu_coupling.selection) do sel
+        sel !== nothing && state.surface_coupling_mode[] !== sel && (state.surface_coupling_mode[] = sel)
+    end
+    on(state.surface_coupling_mode) do m
+        menu_coupling.selection[] !== m && (menu_coupling.selection[] = m)
+    end
+
+    for blk in voxel_blocks
+        set_block_visible!(blk, is_voxel[])
+    end
+    on(is_voxel) do vis
+        for blk in voxel_blocks
+            set_block_visible!(blk, vis)
+        end
+    end
 
     btn_vox_ok = Button(
         sc;
@@ -1702,11 +1857,12 @@ function build_voxel_panel!(state::AppState, geom_card_rect::Observable{Rect2f},
     set_overdraw_recursive!(btn_vox_ok.blockscene)
 
     on(btn_vox_ok.clicks) do _
-        val = tryparse(Int, strip(tb_res.stored_string[]))
-        if val !== nothing && 10 <= val <= 1000 && state.res[] != val
-            state.res[] = val
+        if state.solver_mode[] === :voxel_3d
+            val = tryparse(Int, strip(tb_res.stored_string[]))
+            if val !== nothing && 10 <= val <= state.max_voxel_res && state.res[] != val
+                state.res[] = val
+            end
         end
-        
         state.voxel_confirmed[] = true
     end
     return vox_card_rect

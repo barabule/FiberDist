@@ -919,9 +919,18 @@ end
 
     # 3. GUI AppState mode switch to :surface_2_5d skips VoxelData and solves via 2.5D FIM
     state = FD.init_app_state()
+    FD.setup_3d_scene!(state)
+    FD.build_hud!(state)
     state.solver_mode[] = :surface_2_5d
     @test state.voxeldata[] === nothing
     @test state.surface_data[] isa FD.SurfaceFlowData
     @test length(state.stats[].fill_time) == length(state.meshdata[].mesh.faces)
+    @test all(isfinite, state.stats[].fill_time)
+
+    # Switching 2.5D solver options updates SurfaceFlowData and re-solves cleanly
+    state.surface_thickness_method[] = :tiled_edt
+    state.surface_coupling_mode[] = :through_thickness
+    @test state.surface_data[].thickness_method === :tiled_edt
+    @test state.surface_data[].coupling_mode === :through_thickness
     @test all(isfinite, state.stats[].fill_time)
 end
